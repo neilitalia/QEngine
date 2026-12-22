@@ -61,6 +61,13 @@ void qe_gemv_w4g_s(const void* q, const void* s, int n, int k, const bf16* x, fl
     gemv_workspace_init();
     gemv_w4(w, x, k, y, glu ? n / 2 : n, m, (cudaStream_t)st);
 }
+// [lfm3-wip] stream-taking H16 wrapper (graph capture): xh input already in XH layout; glu=1 makes y the bf16
+// act buffer and writes the XH act to yh (ldyh) for chaining into the next gemv; ldx/ldx/h in halves
+void qe_gemv_w4h_s(const void* q, const void* s, int n, int k, const __half* xh, float* y, int m, int glu,
+                   int ldx, void* yh, int ldyh, void* st) {
+    W4 w{(const uint4*)q, (const bf16*)s, n, k, glu != 0};
+    gemv_w4h(w, xh, ldx, y, glu ? n / 2 : n, m, (cudaStream_t)st, (__half*)yh, ldyh);
+}
 // fp16-accumulate GEMV test hook: packs x into XH itself; glu: y is the bf16 act buffer, yh (optional)
 // the XH act buffer of the same width
 void qe_gemv_w4h(const void* q, const void* s, int n, int k, const bf16* x, float* y, int m, int glu,
