@@ -12,6 +12,8 @@ int pick_warps(int tiles, int units, bool w4, bool int8) {
     static const int nwf = env_int("QE_GEMV_NW_FORCE", 0);  // (q27_1card experiment: every W4 GEMV takes nw)
     // (INT8 matrices keep the old rule: the INT8 head with QE_HEAD4R=0, the Q8 checkpoint's layers; review M2)
     if (w4 && !int8 && nwf > 0) return std::min({nwf, units, kW4hwMaxWarps});  // (<= 5: one split for every kernel and row count; re-review N4)
+    static const int q8nw = env_int("QE_Q8_NW", 4);  // [lfm3-wip] small-tile Q8 GEMMs measured best at 4 warps (tiles <= 2048; head keeps its own rule)
+    if (w4 && int8 && q8nw > 0 && tiles <= 2048) return std::min({q8nw, units, kMaxWarps});
     // [q27-gemv-nw] 1-card shapes where the ~2,048-warp rule picks a bad split (sweep over 1..32 rows):
     // DeltaNet in (1,024 tiles x 40 groups) 2 -> 4, full-attention qkv (896 x 40) 3 -> 5, the INT4 verify head
     // (>= 8,192 tiles x 40) 1 -> 4; every row count of a shape keeps one split (batch == alone). QE_GEMV_NW_RULE=0: off

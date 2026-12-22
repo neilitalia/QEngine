@@ -1292,13 +1292,17 @@ static void pref_chunk(Model& M, Scratch& S, float* invf_full, float* invf_slide
         PPE();
         if (g_cap_mode == 2) cap_take(st, S.px + (size_t)(T - 1) * HID);
         PPB("gemm_w13");
-        if (g_use_glu) mm16(l.w13g, S.px, S.pfb, W13_N, HID, T, st);
+        bool ld_fuseglu = (g_use_glu && g_glu_s && T <= 8);
+        if (ld_fuseglu) g_glu_s(l.w13g.dq, l.w13g.ds, W13_N, HID, S.px, (float*)S.pact, T, 1, (void*)st);
+        else if (g_use_glu) mm16(l.w13g, S.px, S.pfb, W13_N, HID, T, st);
         else mm16(l.w13, S.px, S.pfb, W13_N, HID, T, st);
         PPE();
-        PPB("glu");
-        if (g_use_glu) k_glu_batch<<<(T * INTER + 255) / 256, 256, 0, st>>>(S.pfb, S.pact, T);
-        else k_silu_batch<<<(T * INTER + 255) / 256, 256, 0, st>>>(S.pfb, S.pact, T);
-        PPE();
+        if (!ld_fuseglu) {
+            PPB("glu");
+            if (g_use_glu) k_glu_batch<<<(T * INTER + 255) / 256, 256, 0, st>>>(S.pfb, S.pact, T);
+            else k_silu_batch<<<(T * INTER + 255) / 256, 256, 0, st>>>(S.pfb, S.pact, T);
+            PPE();
+        }
         PPB("gemm_w2");
         mm16(l.w2, S.pact, S.pfb, HID, INTER, T, st);
         PPE();

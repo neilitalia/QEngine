@@ -11,6 +11,27 @@ def rep(old, new, cnt=1):
     assert old in src, 'MISSING: ' + old[:80].replace('\n', ' | ')
     src = src.replace(old, new, cnt)
 
+# 0) GLU-fused w13 gemv for small-T verify chunks (T <= 8); prefill keeps gemm + k_glu_batch
+rep('''        PPB("gemm_w13");
+        if (g_use_glu) mm16(l.w13g, S.px, S.pfb, W13_N, HID, T, st);
+        else mm16(l.w13, S.px, S.pfb, W13_N, HID, T, st);
+        PPE();
+        PPB("glu");
+        if (g_use_glu) k_glu_batch<<<(T * INTER + 255) / 256, 256, 0, st>>>(S.pfb, S.pact, T);
+        else k_silu_batch<<<(T * INTER + 255) / 256, 256, 0, st>>>(S.pfb, S.pact, T);
+        PPE();''', '''        PPB("gemm_w13");
+        bool ld_fuseglu = (g_use_glu && g_glu_s && T <= 8);
+        if (ld_fuseglu) g_glu_s(l.w13g.dq, l.w13g.ds, W13_N, HID, S.px, (float*)S.pact, T, 1, (void*)st);
+        else if (g_use_glu) mm16(l.w13g, S.px, S.pfb, W13_N, HID, T, st);
+        else mm16(l.w13, S.px, S.pfb, W13_N, HID, T, st);
+        PPE();
+        if (!ld_fuseglu) {
+            PPB("glu");
+            if (g_use_glu) k_glu_batch<<<(T * INTER + 255) / 256, 256, 0, st>>>(S.pfb, S.pact, T);
+            else k_silu_batch<<<(T * INTER + 255) / 256, 256, 0, st>>>(S.pfb, S.pact, T);
+            PPE();
+        }''')
+
 # 1) generic tap count + post-23 flag
 rep('''static int g_tap_on = 0;''', '''static int g_tap_on = 0;
 static int g_tap_n = 5;
