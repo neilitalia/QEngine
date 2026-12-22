@@ -7,11 +7,11 @@ sys.path.insert(0, '/home/neil/src/QEngine/tools')
 from qformats.st import f32_to_bf16, bf16_to_f32
 
 MDIR = '/home/neil/models/lfm3-1.7b-bf16'
-OUT = '/home/neil/share/lfm3-runner/calib'
+OUT = sys.argv[1] if len(sys.argv) > 1 else '/home/neil/share/lfm3-runner/calib'
 os.makedirs(OUT, exist_ok=True)
 torch.set_num_threads(24)
 
-ids = [int(x) for x in open('/home/neil/share/lfm3-runner/calib_ids.txt').read().split()]
+ids = [int(x) for x in open(sys.argv[2] if len(sys.argv) > 2 else '/home/neil/share/lfm3-runner/calib_ids.txt').read().split()]
 print('calib tokens', len(ids), flush=True)
 
 model = AutoModelForCausalLM.from_pretrained(MDIR, trust_remote_code=True, dtype=torch.float32,
