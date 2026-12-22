@@ -27,9 +27,17 @@ Modes via env:
 
 - `SERVE=1` — persistent pipe mode for `serve_lfm3.py`: stdin `R <maxgen> <nprompt> <ids...>`;
   stdout `F <tok> <ms>` (first token), `T <tok> <ms>` (subsequent), `E` (end).
-- `PREFILL=1` — batched chunked prefill (`PREFCH`, default 128, max 256). Sets
+- `PREFILL=1` — batched chunked prefill (`PREFCH`, default 256, max 256). Sets
   `QE_GEMM_H16=0 QE_PREFILL_INT8=0 QE_GEMM_TUNE=0` by default (unless already set) so the
   GEMMs match decode's bf16-activation numerics (int8/h16 activation paths diverge ~1e-3).
+  `PREFILL_FAST=1` switches to qengine's int8-activation prefill GEMMs (QE_PREFILL_INT8=1):
+  ~+40% prefill speed, slightly larger logits drift, generated tokens can flip at near-ties.
+- Prefill kernels: query-tiled mma attention (`k_attn_mma`: 16 queries x 64-key tiles,
+  `mma.m16n8k16` for Q@K^T and P@V, online softmax in fp32, bf16 P), parallel-over-T
+  k7 conv (`k_conv_par` + `k_conv_state`), `k_attn_prep_batch`, `k_post_batch`, `k_glu_batch`.
+  `OLDATTN=1`/`OLDCONV=1` fall back to the scalar/tiled versions.
+- Prefill speed (3080 Ti, int4 ckpt): 18.9k tok/s @227 tokens (12.0 ms), 16.0k @1800 (112 ms);
+  fast int8 mode 26.9k @227, 20.6k @1800. Decode unchanged ~650 tok/s.
 - `PREFCHECK=1` — logits parity test: sequential-step prefill vs batched prefill at the
   last prompt position (prints max/mean abs diff, argmax, hashes, prefill ms + tok/s).
   `PREFCHECK2=1` adds an in-process pref-vs-pref A/A check.

@@ -515,6 +515,219 @@ __global__ void k_attn_prep_batch(const float* fbase, const bf16* qw, const bf16
     }
 }
 
+__device__ __forceinline__ void mma_bf16_f(float c[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, "
+        "{%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+// grid (NHEADS, ceil(T/16)), block 256 (8 warps): tensor-core prefill attention.
+// scores: Q(16x128) @ K^T(128x64) via m16n8k16 (warp w computes the 8-key n-tile w)
+// P@V:    P(16x64) @ V(64x128) via m16n8k16 (warp w computes the two 8-dim n-tiles 2w, 2w+1)
+__global__ void k_attn_mma(const bf16* qbuf, const float* fbase, int kind, int p0, int T,
+                           const bf16* kcT, const bf16* vc, bf16* out, int S) {
+    int h = blockIdx.x, qb = blockIdx.y;
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    int g = lane >> 2, t = lane & 3;
+    int q0 = qb * 16;
+    int tlast = (q0 + 15 < T) ? q0 + 15 : T - 1;
+    int p_first = p0 + q0, p_last = p0 + tlast;
+    int kvh = h / 4;
+    int jmin = 0, jmax = p_last;
+    if (kind == 2) { jmin = p_first - (SWA - 1); if (jmin < 0) jmin = 0; }
+    __shared__ __align__(4) bf16 qs[16 * 128];
+    __shared__ __align__(4) bf16 kt[64 * 128];
+    __shared__ __align__(4) bf16 vt[64 * 128];
+    __shared__ __align__(4) bf16 pmat[16 * 64];
+    __shared__ float sc[16 * 64];
+    __shared__ float sh_m[16], sh_l[16], sh_fac[16];
+    __shared__ int sh_pos[16], sh_first[16];
+    for (int i = tid; i < 16 * 128; i += 256) {
+        int rr = i >> 7, dd = i & 127;
+        int tt = q0 + rr; if (tt >= T) tt = T - 1;
+        qs[i] = qbuf[(size_t)tt * NHEADS * HD + h * HD + dd];
+    }
+    if (tid < 16) {
+        int tt = q0 + tid; if (tt >= T) tt = T - 1;
+        int posq = p0 + tt;
+        int fq = 0;
+        if (kind == 2) { fq = posq - (SWA - 1); if (fq < 0) fq = 0; }
+        sh_pos[tid] = posq; sh_first[tid] = fq;
+        sh_m[tid] = -1e30f; sh_l[tid] = 0.0f; sh_fac[tid] = 1.0f;
+    }
+    __syncthreads();
+    float oA[4] = {0, 0, 0, 0}, oB[4] = {0, 0, 0, 0};
+    int nkeys = jmax - jmin + 1;
+    for (int base = 0; base < nkeys; base += 64) {
+        int cnt = nkeys - base; if (cnt > 64) cnt = 64;
+        for (int dd = warp; dd < 128; dd += 8) {
+            for (int jj = lane; jj < 64; jj += 32) {
+                bf16 v = f2b(0.f);
+                if (jj < cnt) {
+                    int j = jmin + base + jj;
+                    int sl = (kind == 2) ? (j & (S - 1)) : j;
+                    v = kcT[((size_t)kvh * HD + dd) * S + sl];
+                }
+                kt[jj * 128 + dd] = v;
+            }
+        }
+        for (int i = tid; i < 64 * 128; i += 256) {
+            int jj = i >> 7, dd = i & 127;
+            bf16 v = f2b(0.f);
+            if (jj < cnt) {
+                int j = jmin + base + jj;
+                int sl = (kind == 2) ? (j & (S - 1)) : j;
+                v = vc[sl * (NKV * HD) + kvh * HD + dd];
+            }
+            vt[i] = v;
+        }
+        __syncthreads();
+        {
+            float sacc[4] = {0, 0, 0, 0};
+            int key0 = warp * 8 + g;
+            const bf16* krow = kt + key0 * 128;
+            for (int kk = 0; kk < 8; kk++) {
+                uint32_t a[4];
+                int koff = kk * 16 + 2 * t;
+                a[0] = *(const uint32_t*)(qs + g * 128 + koff);
+                a[1] = *(const uint32_t*)(qs + (g + 8) * 128 + koff);
+                a[2] = *(const uint32_t*)(qs + g * 128 + koff + 8);
+                a[3] = *(const uint32_t*)(qs + (g + 8) * 128 + koff + 8);
+                uint32_t b0 = *(const uint32_t*)(krow + kk * 16 + 2 * t);
+                uint32_t b1 = *(const uint32_t*)(krow + kk * 16 + 8 + 2 * t);
+                mma_bf16_f(sacc, a, b0, b1);
+            }
+            int kcol = warp * 8 + 2 * t;
+            int j0 = jmin + base + kcol, j1 = j0 + 1;
+            float v0 = sacc[0] * 0.08838834764831845f, v1 = sacc[1] * 0.08838834764831845f;
+            float v2 = sacc[2] * 0.08838834764831845f, v3 = sacc[3] * 0.08838834764831845f;
+            if (j0 < sh_first[g] || j0 > sh_pos[g]) v0 = -1e30f;
+            if (j1 < sh_first[g] || j1 > sh_pos[g]) v1 = -1e30f;
+            if (j0 < sh_first[g + 8] || j0 > sh_pos[g + 8]) v2 = -1e30f;
+            if (j1 < sh_first[g + 8] || j1 > sh_pos[g + 8]) v3 = -1e30f;
+            sc[g * 64 + kcol] = v0;
+            sc[g * 64 + kcol + 1] = v1;
+            sc[(g + 8) * 64 + kcol] = v2;
+            sc[(g + 8) * 64 + kcol + 1] = v3;
+        }
+        __syncthreads();
+        for (int qq = 0; qq < 2; qq++) {
+            int rr = warp * 2 + qq;
+            float v0 = sc[rr * 64 + lane], v1 = sc[rr * 64 + lane + 32];
+            float tm = warp_maxf(fmaxf(v0, v1));
+            tm = __shfl_sync(0xffffffffu, tm, 0);
+            float m_old = sh_m[rr];
+            float nm = fmaxf(m_old, tm);
+            float fac = expf(m_old - nm);
+            float e0 = (v0 > -1e29f) ? expf(v0 - nm) : 0.f;
+            float e1 = (v1 > -1e29f) ? expf(v1 - nm) : 0.f;
+            float ts = warp_sum(e0 + e1);
+            ts = __shfl_sync(0xffffffffu, ts, 0);
+            sc[rr * 64 + lane] = e0;
+            sc[rr * 64 + lane + 32] = e1;
+            pmat[rr * 64 + lane] = f2b(e0);
+            pmat[rr * 64 + lane + 32] = f2b(e1);
+            if (lane == 0) { sh_m[rr] = nm; sh_l[rr] = sh_l[rr] * fac + ts; sh_fac[rr] = fac; }
+        }
+        __syncthreads();
+        float fg = sh_fac[g], fg8 = sh_fac[g + 8];
+        oA[0] *= fg; oA[1] *= fg; oA[2] *= fg8; oA[3] *= fg8;
+        oB[0] *= fg; oB[1] *= fg; oB[2] *= fg8; oB[3] *= fg8;
+        int ntA = warp * 2, ntB = warp * 2 + 1;
+        int dA = ntA * 8 + g, dB = ntB * 8 + g;
+        for (int kk = 0; kk < 4; kk++) {
+            uint32_t a[4];
+            int koff = kk * 16 + 2 * t;
+            a[0] = *(const uint32_t*)(pmat + g * 64 + koff);
+            a[1] = *(const uint32_t*)(pmat + (g + 8) * 64 + koff);
+            a[2] = *(const uint32_t*)(pmat + g * 64 + koff + 8);
+            a[3] = *(const uint32_t*)(pmat + (g + 8) * 64 + koff + 8);
+            int k0 = kk * 16 + 2 * t;
+            const bf16* v0p = vt + (k0) * 128;
+            const bf16* v1p = vt + (k0 + 1) * 128;
+            const bf16* v2p = vt + (k0 + 8) * 128;
+            const bf16* v3p = vt + (k0 + 9) * 128;
+            uint32_t b0A = (uint32_t)__bfloat16_as_ushort(v0p[dA]) | ((uint32_t)__bfloat16_as_ushort(v1p[dA]) << 16);
+            uint32_t b1A = (uint32_t)__bfloat16_as_ushort(v2p[dA]) | ((uint32_t)__bfloat16_as_ushort(v3p[dA]) << 16);
+            uint32_t b0B = (uint32_t)__bfloat16_as_ushort(v0p[dB]) | ((uint32_t)__bfloat16_as_ushort(v1p[dB]) << 16);
+            uint32_t b1B = (uint32_t)__bfloat16_as_ushort(v2p[dB]) | ((uint32_t)__bfloat16_as_ushort(v3p[dB]) << 16);
+            mma_bf16_f(oA, a, b0A, b1A);
+            mma_bf16_f(oB, a, b0B, b1B);
+        }
+        __syncthreads();
+    }
+    {
+        int ntA = warp * 2, ntB = warp * 2 + 1;
+        int c0 = ntA * 8 + 2 * t, c1 = ntB * 8 + 2 * t;
+        int tg0 = q0 + g, tg8 = q0 + g + 8;
+        if (tg0 < T) {
+            float inv = sh_l[g];
+            float gt = 1.0f / (1.0f + expf(-fbase[(size_t)tg0 * QKVG_N + 3072 + h]));
+            bf16* op = out + (size_t)tg0 * HID + h * HD;
+            op[c0] = f2b((oA[0] / inv) * gt);
+            op[c0 + 1] = f2b((oA[1] / inv) * gt);
+            op[c1] = f2b((oB[0] / inv) * gt);
+            op[c1 + 1] = f2b((oB[1] / inv) * gt);
+        }
+        if (tg8 < T) {
+            float inv = sh_l[g + 8];
+            float gt = 1.0f / (1.0f + expf(-fbase[(size_t)tg8 * QKVG_N + 3072 + h]));
+            bf16* op = out + (size_t)tg8 * HID + h * HD;
+            op[c0] = f2b((oA[2] / inv) * gt);
+            op[c0 + 1] = f2b((oA[3] / inv) * gt);
+            op[c1] = f2b((oB[2] / inv) * gt);
+            op[c1 + 1] = f2b((oB[3] / inv) * gt);
+        }
+    }
+}
+
+// parallel-over-T depthwise k7 conv for the prefill chunk: grid (8, T), 256 threads.
+// Reads conv_state read-only (history for s<0); state update is a separate kernel (stream-ordered).
+__global__ void k_conv_par(const float* pf, const bf16* state, const bf16* w, int T, bf16* y) {
+    int d = blockIdx.x * blockDim.x + threadIdx.x;
+    int tt = blockIdx.y;
+    if (d >= HID) return;
+    const bf16* wd = w + d * 7;
+    float win[7];
+    #pragma unroll
+    for (int j = 0; j < 7; j++) {
+        int s = tt - 6 + j;
+        if (s >= 0) {
+            const float* p = pf + (size_t)s * (3 * HID);
+            win[j] = b2f(f2b(p[d] * p[2 * HID + d]));
+        } else {
+            win[j] = b2f(state[d * 6 + (s + 6)]);
+        }
+    }
+    float acc = 0;
+    #pragma unroll
+    for (int j = 0; j < 7; j++) acc += win[j] * b2f(wd[j]);
+    bf16 conv = f2b(acc);
+    const float* pt = pf + (size_t)tt * (3 * HID);
+    y[(size_t)tt * HID + d] = f2b(pt[HID + d] * b2f(conv));
+}
+__global__ void k_conv_state(const float* pf, bf16* state, int T) {
+    int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= HID) return;
+    float old[6], nw[6];
+    #pragma unroll
+    for (int k = 0; k < 6; k++) old[k] = b2f(state[d * 6 + k]);
+    #pragma unroll
+    for (int k = 0; k < 6; k++) {
+        int s = T - 6 + k;
+        if (s >= 0) {
+            const float* p = pf + (size_t)s * (3 * HID);
+            nw[k] = b2f(f2b(p[d] * p[2 * HID + d]));
+        } else {
+            nw[k] = old[s + 6];
+        }
+    }
+    #pragma unroll
+    for (int k = 0; k < 6; k++) state[d * 6 + k] = f2b(nw[k]);
+}
+
 // grid (NHEADS, ceil(T/16)), block 256: query-tiled online-softmax attention: 16 queries x 16 dim-groups
 // (8 dims each). K/V tiles are loaded once per 32 keys and shared across the 16 queries.
 __global__ void k_attn_batch_q(const bf16* qbuf, const float* fbase, int kind, int p0, int T,
@@ -932,7 +1145,7 @@ static void step_f(Model& M, Scratch& S, float* invf_full, float* invf_slide, in
 #undef PE
 }
 
-static int g_pref = 0, g_pref_ch = 128;
+static int g_pref = 0, g_pref_ch = 256;
 static int g_pprof = 0, g_pn = 0;
 static cudaEvent_t g_pev[32768];
 static const char* g_plbl[16384];
@@ -950,7 +1163,12 @@ static void pref_chunk(Model& M, Scratch& S, float* invf_full, float* invf_slide
             g_gemm_s(l.in_proj.dq, l.in_proj.ds, 3 * HID, HID, S.px, S.pfb, T, (void*)st);
             PPE();
             PPB("conv");
-            k_conv_prefill<<<8, 256, 0, st>>>(S.pfb, l.conv_state, l.conv_w, T, S.pz);
+            if (getenv("OLDCONV")) {
+                k_conv_prefill<<<8, 256, 0, st>>>(S.pfb, l.conv_state, l.conv_w, T, S.pz);
+            } else {
+                k_conv_par<<<dim3(8, T), 256, 0, st>>>(S.pfb, l.conv_state, l.conv_w, T, S.pz);
+                k_conv_state<<<8, 256, 0, st>>>(S.pfb, l.conv_state, T);
+            }
             PPE();
             PPB("gemm_outproj");
             g_gemm_s(l.out_proj.dq, l.out_proj.ds, HID, HID, S.pz, S.pfb, T, (void*)st);
@@ -965,7 +1183,10 @@ static void pref_chunk(Model& M, Scratch& S, float* invf_full, float* invf_slide
             k_attn_prep_batch<<<dim3(20, T), 128, 0, st>>>(S.pfb, l.q_norm, l.k_norm, invf, l.kind, p0, l.kc, l.vc, S.pq, l.maxseq);
             PPE();
             PPB("attn");
-            k_attn_batch_q<<<dim3(NHEADS, (T + 15) / 16), 256, 0, st>>>(S.pq, S.pfb, l.kind, p0, T, l.kc, l.vc, S.pz, l.maxseq);
+            if (getenv("OLDATTN"))
+                k_attn_batch_q<<<dim3(NHEADS, (T + 15) / 16), 256, 0, st>>>(S.pq, S.pfb, l.kind, p0, T, l.kc, l.vc, S.pz, l.maxseq);
+            else
+                k_attn_mma<<<dim3(NHEADS, (T + 15) / 16), 256, 0, st>>>(S.pq, S.pfb, l.kind, p0, T, l.kc, l.vc, S.pz, l.maxseq);
             PPE();
             if (g_cap_mode == 2 && i == g_cap_layer && g_capattn) { cudaStreamSynchronize(st); cudaMemcpy(g_capattn, S.pz + (size_t)(T - 1) * HID, HID * 2, cudaMemcpyDeviceToHost); }
             PPB("gemm_op");
@@ -1011,7 +1232,7 @@ int main(int argc, char** argv) {
     }
     if (getenv("PREFILL")) {
         if (!getenv("QE_GEMM_H16")) setenv("QE_GEMM_H16", "0", 0);
-        if (!getenv("QE_PREFILL_INT8")) setenv("QE_PREFILL_INT8", "0", 0);
+        if (!getenv("QE_PREFILL_INT8")) setenv("QE_PREFILL_INT8", getenv("PREFILL_FAST") ? "1" : "0", 0);
         if (!getenv("QE_GEMM_TUNE")) setenv("QE_GEMM_TUNE", "0", 0);
     }
     std::string dir = argv[1]; load_lib(argv[2]);
