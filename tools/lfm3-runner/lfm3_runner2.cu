@@ -515,6 +515,121 @@ __global__ void k_attn_prep_batch(const float* fbase, const bf16* qw, const bf16
     }
 }
 
+// grid (NHEADS, ceil(T/16)), block 256: query-tiled online-softmax attention: 16 queries x 16 dim-groups
+// (8 dims each). K/V tiles are loaded once per 32 keys and shared across the 16 queries.
+__global__ void k_attn_batch_q(const bf16* qbuf, const float* fbase, int kind, int p0, int T,
+                               const bf16* kcT, const bf16* vc, bf16* out, int S) {
+    int h = blockIdx.x, qb = blockIdx.y;
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    int r = tid >> 4, dg = tid & 15;
+    int q0 = qb * 16;
+    int tlast = (q0 + 15 < T) ? q0 + 15 : T - 1;
+    int p_first = p0 + q0, p_last = p0 + tlast;
+    int kvh = h / 4;
+    int jmin = 0, jmax = p_last;
+    if (kind == 2) { jmin = p_first - (SWA - 1); if (jmin < 0) jmin = 0; }
+    __shared__ bf16 qs[16 * 128];
+    __shared__ bf16 kt[32 * 128];
+    __shared__ bf16 vt[32 * 128];
+    __shared__ float sc[16 * 32];
+    __shared__ float sh_m[16], sh_l[16];
+    for (int i = tid; i < 16 * 128; i += 256) {
+        int rr = i >> 7, dd = i & 127;
+        int tt = q0 + rr; if (tt >= T) tt = T - 1;
+        qs[i] = qbuf[(size_t)tt * NHEADS * HD + h * HD + dd];
+    }
+    if (tid < 16) { sh_m[tid] = -1e30f; sh_l[tid] = 0.0f; }
+    __syncthreads();
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    int nkeys = jmax - jmin + 1;
+    for (int base = 0; base < nkeys; base += 32) {
+        int cnt = nkeys - base; if (cnt > 32) cnt = 32;
+        for (int dd = warp; dd < 128; dd += 8) {
+            int jj = lane;
+            if (jj < cnt) {
+                int j = jmin + base + jj;
+                int sl = (kind == 2) ? (j & (S - 1)) : j;
+                kt[jj * 128 + dd] = kcT[((size_t)kvh * HD + dd) * S + sl];
+            }
+        }
+        for (int i = tid; i < cnt * 128; i += 256) {
+            int jj = i >> 7, dd = i & 127;
+            int j = jmin + base + jj;
+            int sl = (kind == 2) ? (j & (S - 1)) : j;
+            vt[jj * 128 + dd] = vc[sl * (NKV * HD) + kvh * HD + dd];
+        }
+        __syncthreads();
+        // scores for the warp's 2 query slots
+        for (int qq = 0; qq < 2; qq++) {
+            int rr = warp * 2 + qq;
+            int tq = q0 + rr; if (tq >= T) tq = T - 1;
+            int posq = p0 + tq;
+            int firstq = 0;
+            if (kind == 2) { firstq = posq - (SWA - 1); if (firstq < 0) firstq = 0; }
+            const bf16* qp = qs + rr * 128;
+            for (int jj = 0; jj < cnt; jj++) {
+                int j = jmin + base + jj;
+                float sv;
+                if (j < firstq || j > posq) sv = -1e30f;
+                else {
+                    const bf16* kp = kt + jj * 128;
+                    float v = 0.f;
+                    #pragma unroll
+                    for (int d = 0; d < 4; d++) {
+                        int dd = lane * 4 + d;
+                        v += b2f(qp[dd]) * b2f(kp[dd]);
+                    }
+                    v = warp_sum(v);
+                    v = __shfl_sync(0xffffffffu, v, 0);
+                    sv = v * 0.08838834764831845f;
+                }
+                if (lane == 0) sc[rr * 32 + jj] = sv;
+            }
+        }
+        __syncwarp();
+        float myfac = 1.0f;
+        for (int qq = 0; qq < 2; qq++) {
+            int rr = warp * 2 + qq;
+            float v = (lane < cnt) ? sc[rr * 32 + lane] : -1e30f;
+            float tm = warp_maxf(v);
+            tm = __shfl_sync(0xffffffffu, tm, 0);
+            float m_old = sh_m[rr];
+            float nm = fmaxf(m_old, tm);
+            float fac = expf(m_old - nm);
+            float e = (lane < cnt) ? expf(sc[rr * 32 + lane] - nm) : 0.f;
+            float ts = warp_sum(e);
+            ts = __shfl_sync(0xffffffffu, ts, 0);
+            if (lane < cnt) sc[rr * 32 + lane] = e;
+            if (lane == 0) { sh_m[rr] = nm; sh_l[rr] = sh_l[rr] * fac + ts; }
+            if (rr == r) myfac = fac;
+        }
+        __syncwarp();
+        if (myfac != 1.0f) {
+            #pragma unroll
+            for (int k = 0; k < 8; k++) acc[k] *= myfac;
+        }
+        {
+            const float* wrow = sc + r * 32;
+            int d0 = dg * 8;
+            for (int jj = 0; jj < cnt; jj++) {
+                float w = wrow[jj];
+                const bf16* vp = vt + jj * 128 + d0;
+                #pragma unroll
+                for (int k = 0; k < 8; k++) acc[k] += w * b2f(vp[k]);
+            }
+        }
+        __syncthreads();
+    }
+    int t_out = q0 + r;
+    if (t_out < T) {
+        float gt = 1.0f / (1.0f + expf(-fbase[(size_t)t_out * QKVG_N + 3072 + h]));
+        float inv = sh_l[r];
+        bf16* op = out + (size_t)t_out * HID + h * HD + dg * 8;
+        #pragma unroll
+        for (int k = 0; k < 8; k++) op[k] = f2b((acc[k] / inv) * gt);
+    }
+}
+
 // grid (NHEADS, T), block 128: online-softmax attention for one query token & head over keys [first, pos]
 __global__ void k_attn_batch(const bf16* qbuf, const float* fbase, int kind, int p0,
                              const bf16* kcT, const bf16* vc, bf16* out, int S) {
@@ -748,8 +863,8 @@ static void alloc_scratch(Scratch& S) {
     auto A = [](auto** p, size_t n) { CK(cudaMalloc(p, n * sizeof(**p) + 256)); };
     A(&S.h, HID); A(&S.x, HID); A(&S.g, HID); A(&S.act, INTER); A(&S.q, NHEADS * HD); A(&S.attn, HID);
     A(&S.fa, W13_N); A(&S.fc, HID); A(&S.fk, NKV * HD); A(&S.fv, NKV * HD); A(&S.fg, 16); A(&S.logits, VOCAB);
-    A(&S.ph, 128 * HID); A(&S.px, 128 * HID); A(&S.pz, 128 * HID); A(&S.pact, 128 * INTER); A(&S.pq, 128 * NHEADS * HD);
-    A(&S.pfb, 128 * W13_N);
+    A(&S.ph, 256 * HID); A(&S.px, 256 * HID); A(&S.pz, 256 * HID); A(&S.pact, 256 * INTER); A(&S.pq, 256 * NHEADS * HD);
+    A(&S.pfb, 256 * W13_N);
 }
 
 static int g_mode = 0;  // 0 normal, 1 skip gemvs, 2 skip small kernels
@@ -818,36 +933,64 @@ static void step_f(Model& M, Scratch& S, float* invf_full, float* invf_slide, in
 }
 
 static int g_pref = 0, g_pref_ch = 128;
+static int g_pprof = 0, g_pn = 0;
+static cudaEvent_t g_pev[32768];
+static const char* g_plbl[16384];
+#define PPB(nm) do { if (g_pprof) { g_plbl[g_pn] = nm; cudaEventRecord(g_pev[2 * g_pn], st); } } while (0)
+#define PPE() do { if (g_pprof) { cudaEventRecord(g_pev[2 * g_pn + 1], st); g_pn++; } } while (0)
 static void pref_chunk(Model& M, Scratch& S, float* invf_full, float* invf_slide, int* seqd, int p0, int T, cudaStream_t st) {
+    PPB("embed");
     k_embed_norm_batch<<<T, 256, 0, st>>>(M.embed, seqd, p0, M.L[0].op_norm, EPS, S.ph, S.px);
+    PPE();
     if (g_cap_mode == 2) cap_take(st, S.px + (size_t)(T - 1) * HID);
     for (int i = 0; i < NLAYERS; i++) {
         Layer& l = M.L[i];
         if (l.kind == 0) {
+            PPB("gemm_inproj");
             g_gemm_s(l.in_proj.dq, l.in_proj.ds, 3 * HID, HID, S.px, S.pfb, T, (void*)st);
+            PPE();
+            PPB("conv");
             k_conv_prefill<<<8, 256, 0, st>>>(S.pfb, l.conv_state, l.conv_w, T, S.pz);
+            PPE();
+            PPB("gemm_outproj");
             g_gemm_s(l.out_proj.dq, l.out_proj.ds, HID, HID, S.pz, S.pfb, T, (void*)st);
+            PPE();
         } else {
+            PPB("gemm_qkvg");
             g_gemm_s(l.qkvg.dq, l.qkvg.ds, QKVG_N, HID, S.px, S.pfb, T, (void*)st);
+            PPE();
             if (g_cap_mode == 2 && i == g_cap_layer && g_capf) { cudaStreamSynchronize(st); cudaMemcpy(g_capf, S.pfb + (size_t)(T - 1) * QKVG_N, QKVG_N * 4, cudaMemcpyDeviceToHost); }
             float* invf = (l.kind == 1) ? invf_full : invf_slide;
+            PPB("prep");
             k_attn_prep_batch<<<dim3(20, T), 128, 0, st>>>(S.pfb, l.q_norm, l.k_norm, invf, l.kind, p0, l.kc, l.vc, S.pq, l.maxseq);
-            k_attn_batch<<<dim3(NHEADS, T), 128, 0, st>>>(S.pq, S.pfb, l.kind, p0, l.kc, l.vc, S.pz, l.maxseq);
+            PPE();
+            PPB("attn");
+            k_attn_batch_q<<<dim3(NHEADS, (T + 15) / 16), 256, 0, st>>>(S.pq, S.pfb, l.kind, p0, T, l.kc, l.vc, S.pz, l.maxseq);
+            PPE();
             if (g_cap_mode == 2 && i == g_cap_layer && g_capattn) { cudaStreamSynchronize(st); cudaMemcpy(g_capattn, S.pz + (size_t)(T - 1) * HID, HID * 2, cudaMemcpyDeviceToHost); }
+            PPB("gemm_op");
             g_gemm_s(l.op.dq, l.op.ds, HID, HID, S.pz, S.pfb, T, (void*)st);
+            PPE();
         }
+        PPB("post");
         k_post_batch<<<T, 512, 0, st>>>(S.ph, S.pfb, l.post_op, l.ffn_norm, EPS, S.px);
+        PPE();
         if (g_cap_mode == 2) cap_take(st, S.px + (size_t)(T - 1) * HID);
-        if (g_use_glu) {
-            g_gemm_s(l.w13g.dq, l.w13g.ds, W13_N, HID, S.px, S.pfb, T, (void*)st);
-            k_glu_batch<<<(T * INTER + 255) / 256, 256, 0, st>>>(S.pfb, S.pact, T);
-        } else {
-            g_gemm_s(l.w13.dq, l.w13.ds, W13_N, HID, S.px, S.pfb, T, (void*)st);
-            k_silu_batch<<<(T * INTER + 255) / 256, 256, 0, st>>>(S.pfb, S.pact, T);
-        }
+        PPB("gemm_w13");
+        if (g_use_glu) g_gemm_s(l.w13g.dq, l.w13g.ds, W13_N, HID, S.px, S.pfb, T, (void*)st);
+        else g_gemm_s(l.w13.dq, l.w13.ds, W13_N, HID, S.px, S.pfb, T, (void*)st);
+        PPE();
+        PPB("glu");
+        if (g_use_glu) k_glu_batch<<<(T * INTER + 255) / 256, 256, 0, st>>>(S.pfb, S.pact, T);
+        else k_silu_batch<<<(T * INTER + 255) / 256, 256, 0, st>>>(S.pfb, S.pact, T);
+        PPE();
+        PPB("gemm_w2");
         g_gemm_s(l.w2.dq, l.w2.ds, HID, INTER, S.pact, S.pfb, T, (void*)st);
+        PPE();
         const bf16* nextw = (i + 1 < NLAYERS) ? M.L[i + 1].op_norm : M.final_norm;
+        PPB("post");
         k_post_batch<<<T, 512, 0, st>>>(S.ph, S.pfb, l.post_ffn, nextw, EPS, S.px);
+        PPE();
         if (g_cap_mode == 2) cap_take(st, S.px + (size_t)(T - 1) * HID);
     }
 }
@@ -880,7 +1023,7 @@ int main(int argc, char** argv) {
     if (getenv("GEMMMAX")) g_gemm_max = atoi(getenv("GEMMMAX"));
     if (getenv("SKINNY")) g_use_skinny = 1;
     if (getenv("PREFILL")) g_pref = 1;
-    if (const char* pc = getenv("PREFCH")) { g_pref_ch = atoi(pc); if (g_pref_ch < 8) g_pref_ch = 8; if (g_pref_ch > 128) g_pref_ch = 128; }
+    if (const char* pc = getenv("PREFCH")) { g_pref_ch = atoi(pc); if (g_pref_ch < 8) g_pref_ch = 8; if (g_pref_ch > 256) g_pref_ch = 256; }
     int genlen = atoi(argv[3]);
     std::vector<int> ids;
     { std::string s = argv[4]; size_t p = 0;
@@ -1160,10 +1303,26 @@ int main(int argc, char** argv) {
         CK(cudaStreamSynchronize(0));
         reset_state(); CK(cudaDeviceSynchronize());
         CK(cudaMemcpy(seq, ids.data(), (size_t)P * 4, cudaMemcpyHostToDevice));
+        int want_prof = getenv("PREFTIME") != nullptr;
+        if (want_prof) { for (int i = 0; i < 32768; i++) cudaEventCreate(&g_pev[i]); g_pn = 0; g_pprof = 1; }
         auto tb = std::chrono::steady_clock::now();
         pref_prompt(M, S, invf_full, invf_slide, seq, P - 1, 0);
         CK(cudaStreamSynchronize(0));
         double pre_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb).count();
+        if (want_prof) {
+            g_pprof = 0;
+            struct PS { const char* n; double sum; int cnt; } ps[16]; int ns = 0;
+            for (int i = 0; i < g_pn; i++) {
+                float el = 0; cudaEventElapsedTime(&el, g_pev[2 * i], g_pev[2 * i + 1]);
+                int j = 0; while (j < ns && strcmp(ps[j].n, g_plbl[i]) != 0) j++;
+                if (j == ns) { ps[ns].n = g_plbl[i]; ps[ns].sum = 0; ps[ns].cnt = 0; ns++; }
+                ps[j].sum += el; ps[j].cnt++;
+            }
+            for (int i = 0; i < ns; i++) for (int j = i + 1; j < ns; j++) if (ps[j].sum > ps[i].sum) { auto t2 = ps[i]; ps[i] = ps[j]; ps[j] = t2; }
+            printf("PREFTIME P=%d CH=%d total %.2f ms, %d stages\n", P, g_pref_ch, pre_ms, g_pn);
+            for (int i = 0; i < ns; i++)
+                printf("  %-14s n=%4d sum %8.3f ms  avg %7.2f us\n", ps[i].n, ps[i].cnt, ps[i].sum, ps[i].sum * 1000.0 / ps[i].cnt);
+        }
         *pin = P - 1; CK(cudaMemcpyAsync(posd, pin, 4, cudaMemcpyHostToDevice, 0));
         step_f(M, S, invf_full, invf_slide, seq, posd, 0, smFull);
         CK(cudaDeviceSynchronize());
