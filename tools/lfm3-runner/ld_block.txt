@@ -1,0 +1,351 @@
+// ================= Lottolabs DFlash-style drafter (block 8, 3 layers, taps 2/12/23) =================
+#define LD_D 2048
+#define LD_I 6144
+#define LD_HD 128
+#define LD_H 16
+#define LD_KV 4
+#define LD_BLK 8
+#define LD_WIN 2048
+#define LD_VD 65536
+#define LD_KVD 512
+
+struct LdLayer { bf16 *n1,*n2,*qnorm,*knorm,*wq,*wk,*wv,*wo,*wgate,*wup,*wdown; W4 wq4,wk4,wv4,wo4,wgate4,wup4,wdown4; };
+struct LdCtx {
+    bf16 *fc,*hnorm,*gain,*maskbuf,*fnorm,*head;
+    W4 fc4, head4;
+    int quant;
+    LdLayer L[3];
+    int *vocab;
+    bf16 *ctxring;          // [WIN][D]
+    bf16 *kring,*vring;     // [3][WIN][512]
+    bf16 *b_x;              // [16][6144]
+    bf16 *b_x2;             // [16][2048]
+    bf16 *b_act;            // [16][6144]
+    bf16 *qb,*kb,*vb,*ob,*hout;  // [16][2048],[16][512],[16][512],[16][2048],[16][2048]
+    float *h;               // [16][2048]
+    float *f_fc,*f_q,*f_k,*f_v,*f_o,*f_g,*f_u,*f_logits;
+    int *dev_tok; float *dev_margin;
+    int *a_dev, *anc_dev;
+};
+
+static float* g_ld_invf = nullptr;
+
+__global__ void k_ld_taps_norm(const bf16* feat, int pos0, int T, bf16* xout) {
+    int t = blockIdx.x;
+    if (t >= 16) return;
+    __shared__ float ws[8];
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    if (t >= T) { for (int i = tid; i < LD_I; i += 256) xout[(size_t)t * LD_I + i] = f2b(0.f); return; }
+    for (int k = 0; k < 3; k++) {
+        const bf16* fp = feat + ((size_t)(pos0 + t) * 3 + k) * LD_D;
+        float s = 0.f;
+        for (int i = tid; i < LD_D; i += 256) { float v = b2f(fp[i]); s += v * v; }
+        s = warp_sum(s);
+        if (lane == 0) ws[warp] = s;
+        __syncthreads();
+        float tot = 0.f; for (int q = 0; q < 8; q++) tot += ws[q];
+        float r = rsqrtf(tot / (float)LD_D + 1e-6f);
+        for (int i = tid; i < LD_D; i += 256) xout[(size_t)t * LD_I + k * LD_D + i] = f2b(b2f(fp[i]) * r);
+        __syncthreads();
+    }
+}
+
+__global__ void k_ld_ctx_norm(const float* fc_out, const bf16* w, int from, int T, bf16* ctxring, bf16* xrows) {
+    int t = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    __shared__ float ws[8];
+    if (t >= 16) return;
+    bf16* xr = xrows + (size_t)t * LD_D;
+    if (t >= T) { for (int i = tid; i < LD_D; i += 256) xr[i] = f2b(0.f); return; }
+    const float* fp = fc_out + (size_t)t * LD_D;
+    float s = 0.f; for (int i = tid; i < LD_D; i += 256) { float v = fp[i]; s += v * v; }
+    s = warp_sum(s); if (lane == 0) ws[warp] = s; __syncthreads();
+    float tot = 0.f; for (int q = 0; q < 8; q++) tot += ws[q];
+    float r = rsqrtf(tot / (float)LD_D + 1e-5f);
+    bf16* dst = ctxring + (size_t)((from + t) & (LD_WIN - 1)) * LD_D;
+    for (int i = tid; i < LD_D; i += 256) { float v = fp[i] * r * b2f(w[i]); xr[i] = f2b(v); dst[i] = f2b(v); }
+}
+
+__global__ void k_ld_kvprep(const float* fk, const float* fv, const bf16* kn, const float* invf, int from, int T,
+                            bf16* kring_l, bf16* vring_l) {
+    int hh = blockIdx.x, t = blockIdx.y, tid = threadIdx.x;
+    if (t >= T) return;
+    int pos = from + t;
+    __shared__ float ws[4];
+    int warp = tid >> 5, lane = tid & 31;
+    const float* kp = fk + (size_t)t * 512 + hh * 128;
+    float s = kp[tid] * kp[tid]; s = warp_sum(s);
+    if (lane == 0) ws[warp] = s; __syncthreads();
+    float r = rsqrtf((ws[0] + ws[1] + ws[2] + ws[3]) / 128.f + 1e-5f);
+    int slot = pos & (LD_WIN - 1);
+    if (tid < 64) {
+        float a0 = kp[tid] * r * b2f(kn[tid]);
+        float a1 = kp[tid + 64] * r * b2f(kn[tid + 64]);
+        float ang = (float)pos * invf[tid];
+        float c = __cosf(ang), sn = __sinf(ang);
+        kring_l[(size_t)slot * 512 + hh * 128 + tid] = f2b(a0 * c - a1 * sn);
+        kring_l[(size_t)slot * 512 + hh * 128 + tid + 64] = f2b(a1 * c + a0 * sn);
+    }
+    const float* vp = fv + (size_t)t * 512 + hh * 128;
+    vring_l[(size_t)slot * 512 + hh * 128 + tid] = f2b(vp[tid]);
+}
+
+__global__ void k_ld_rmsw(const float* h, const bf16* w, bf16* out, int nrows) {
+    int t = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    __shared__ float ws[8];
+    if (t >= 16) return;
+    if (t >= nrows) { for (int i = tid; i < LD_D; i += 256) out[(size_t)t * LD_D + i] = f2b(0.f); return; }
+    const float* hp = h + (size_t)t * LD_D;
+    float s = 0.f; for (int i = tid; i < LD_D; i += 256) { float v = hp[i]; s += v * v; }
+    s = warp_sum(s); if (lane == 0) ws[warp] = s; __syncthreads();
+    float tot = 0.f; for (int q = 0; q < 8; q++) tot += ws[q];
+    float r = rsqrtf(tot / (float)LD_D + 1e-5f);
+    for (int i = tid; i < LD_D; i += 256) out[(size_t)t * LD_D + i] = f2b(hp[i] * r * b2f(w[i]));
+}
+
+__global__ void k_ld_init(const bf16* embed, const int* anc, const bf16* gain, const bf16* ctxring, const int* ad,
+                          const bf16* mask, float* h) {
+    int t = blockIdx.x;
+    int a = *ad;
+    const bf16* erow = embed + (size_t)(*anc) * LD_D;
+    const bf16* crow = ctxring + (size_t)((a - 1) & (LD_WIN - 1)) * LD_D;
+    if (t >= 16) return;
+    if (t >= 8) { for (int j = threadIdx.x; j < LD_D; j += blockDim.x) h[(size_t)t * LD_D + j] = 0.f; return; }
+    for (int j = threadIdx.x; j < LD_D; j += blockDim.x)
+        h[(size_t)t * LD_D + j] = b2f(erow[j]) + b2f(gain[j]) * b2f(crow[j]) + b2f(mask[(size_t)t * LD_D + j]);
+}
+
+__global__ void k_ld_qkvprep(const float* fq, const float* fk, const float* fv, const bf16* qn, const bf16* kn,
+                             const float* invf, const int* ad, bf16* qb, bf16* kb, bf16* vb) {
+    int b = blockIdx.x, t = blockIdx.y, tid = threadIdx.x;
+    __shared__ float ws[4];
+    int warp = tid >> 5, lane = tid & 31;
+    int pos = *ad + t;
+    const float* src = (b < 16) ? (fq + (size_t)t * LD_D + b * 128) : (fk + (size_t)t * 512 + (b - 16) * 128);
+    const bf16* nw = (b < 16) ? qn : kn;
+    float s = src[tid] * src[tid]; s = warp_sum(s);
+    if (lane == 0) ws[warp] = s; __syncthreads();
+    float r = rsqrtf((ws[0] + ws[1] + ws[2] + ws[3]) / 128.f + 1e-5f);
+    if (tid < 64) {
+        float a0 = src[tid] * r * b2f(nw[tid]);
+        float a1 = src[tid + 64] * r * b2f(nw[tid + 64]);
+        float ang = (float)pos * invf[tid];
+        float c = __cosf(ang), sn = __sinf(ang);
+        bf16* dst = (b < 16) ? (qb + (size_t)t * LD_D + b * 128) : (kb + (size_t)t * 512 + (b - 16) * 128);
+        dst[tid] = f2b(a0 * c - a1 * sn);
+        dst[tid + 64] = f2b(a1 * c + a0 * sn);
+    }
+    if (b >= 16) {
+        const float* vp = fv + (size_t)t * 512 + (b - 16) * 128;
+        vb[(size_t)t * 512 + (b - 16) * 128 + tid] = f2b(vp[tid]);
+    }
+}
+
+// non-causal attention over context window ring [a-nctx, a) + block rows [0..T)
+__global__ void k_ld_attn(const bf16* qb, const bf16* kb, const bf16* vb, const bf16* kring_l, const bf16* vring_l,
+                          const int* ad, int T, bf16* out) {
+    int h = blockIdx.x;
+    int a = *ad;
+    int nctx = (a < LD_WIN) ? a : LD_WIN;
+    int wstart = a - nctx;
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    int r = tid >> 4, dg = tid & 15;
+    int kvh = h / 4;
+    __shared__ __align__(4) bf16 qs[16 * 128];
+    __shared__ __align__(4) bf16 kt[32 * 128];
+    __shared__ __align__(4) bf16 vt[32 * 128];
+    __shared__ float sc[16 * 32];
+    __shared__ float sh_m[16], sh_l[16];
+    for (int i = tid; i < 16 * 128; i += 256) qs[i] = qb[(size_t)(i >> 7) * LD_D + h * 128 + (i & 127)];
+    if (tid < 16) { sh_m[tid] = -1e30f; sh_l[tid] = 0.0f; }
+    __syncthreads();
+    float acc[8] = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+    int nkeys = nctx + T;
+    for (int base = 0; base < nkeys; base += 32) {
+        int cnt = nkeys - base; if (cnt > 32) cnt = 32;
+        for (int i = tid; i < cnt * 128; i += 256) {
+            int jj = i >> 7, dd = i & 127;
+            int j = base + jj;
+            bf16 kv_, vv_;
+            if (j < nctx) {
+                int slot = (wstart + j) & (LD_WIN - 1);
+                kv_ = kring_l[(size_t)slot * 512 + kvh * 128 + dd];
+                vv_ = vring_l[(size_t)slot * 512 + kvh * 128 + dd];
+            } else {
+                kv_ = kb[(size_t)(j - nctx) * 512 + kvh * 128 + dd];
+                vv_ = vb[(size_t)(j - nctx) * 512 + kvh * 128 + dd];
+            }
+            kt[jj * 128 + dd] = kv_;
+            vt[jj * 128 + dd] = vv_;
+        }
+        __syncthreads();
+        for (int qq = 0; qq < 2; qq++) {
+            int rr = warp * 2 + qq;
+            const bf16* qp = qs + rr * 128;
+            for (int jj = 0; jj < cnt; jj++) {
+                const bf16* kp2 = kt + jj * 128;
+                float v = 0.f;
+                #pragma unroll
+                for (int d = 0; d < 4; d++) { int dd = lane * 4 + d; v += b2f(qp[dd]) * b2f(kp2[dd]); }
+                v = warp_sum(v);
+                v = __shfl_sync(0xffffffffu, v, 0);
+                if (lane == 0) sc[rr * 32 + jj] = v * 0.08838834764831845f;
+            }
+        }
+        __syncwarp();
+        float myfac = 1.0f;
+        for (int qq = 0; qq < 2; qq++) {
+            int rr = warp * 2 + qq;
+            float v = (lane < cnt) ? sc[rr * 32 + lane] : -1e30f;
+            float tm = warp_maxf(v); tm = __shfl_sync(0xffffffffu, tm, 0);
+            float m_old = sh_m[rr];
+            float nm = fmaxf(m_old, tm);
+            float fac = expf(m_old - nm);
+            float e = (lane < cnt) ? expf(sc[rr * 32 + lane] - nm) : 0.f;
+            float ts = warp_sum(e); ts = __shfl_sync(0xffffffffu, ts, 0);
+            if (lane < cnt) sc[rr * 32 + lane] = e;
+            if (lane == 0) { sh_m[rr] = nm; sh_l[rr] = sh_l[rr] * fac + ts; }
+            if (rr == r) myfac = fac;
+        }
+        __syncwarp();
+        #pragma unroll
+        for (int k = 0; k < 8; k++) acc[k] *= myfac;
+        const float* wrow = sc + r * 32;
+        int d0 = dg * 8;
+        for (int jj = 0; jj < cnt; jj++) {
+            float w = wrow[jj];
+            const bf16* vp = vt + jj * 128 + d0;
+            #pragma unroll
+            for (int k = 0; k < 8; k++) acc[k] += w * b2f(vp[k]);
+        }
+        __syncthreads();
+    }
+    __syncthreads();
+    if (r < 8) {
+        float inv = 1.0f / sh_l[r];
+        bf16* op = out + (size_t)r * LD_D + h * 128 + dg * 8;
+        #pragma unroll
+        for (int k = 0; k < 8; k++) op[k] = f2b(acc[k] * inv);
+    }
+}
+
+__global__ void k_ld_addh(float* h, const float* adds) {
+    int t = blockIdx.x;
+    if (t >= 8) return;
+    for (int j = threadIdx.x; j < LD_D; j += blockDim.x) h[(size_t)t * LD_D + j] += adds[(size_t)t * LD_D + j];
+}
+
+__global__ void k_ld_glu(const float* g, const float* u, bf16* out) {
+    int t = blockIdx.x;
+    if (t >= 16) return;
+    if (t >= 8) { for (int i = threadIdx.x; i < LD_I; i += blockDim.x) out[(size_t)t * LD_I + i] = f2b(0.f); return; }
+    for (int i = threadIdx.x; i < LD_I; i += blockDim.x) {
+        float gv = g[(size_t)t * LD_I + i];
+        out[(size_t)t * LD_I + i] = f2b((gv / (1.f + __expf(-gv))) * u[(size_t)t * LD_I + i]);
+    }
+}
+
+__global__ void k_ld_gather_head(const bf16* embed, const int* vocab, bf16* head, int rows) {
+    int r = blockIdx.x;
+    if (r >= rows) return;
+    const bf16* src = embed + (size_t)vocab[r] * LD_D;
+    bf16* dst = head + (size_t)r * LD_D;
+    for (int i = threadIdx.x; i < LD_D; i += blockDim.x) dst[i] = src[i];
+}
+
+__global__ void k_ld_argmax(const float* logits, int n, int* tokout, const int* vocab, float* margin) {
+    int row = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    __shared__ float sv[32]; __shared__ int si[32];
+    __shared__ int gbi; __shared__ float gbv;
+    const float* x = logits + (size_t)row * n;
+    float best = -1e30f; int bi = 0;
+    for (int i = tid; i < n; i += blockDim.x) { float v = x[i]; if (v > best) { best = v; bi = i; } }
+    for (int o = 16; o > 0; o >>= 1) {
+        float ov = __shfl_down_sync(0xffffffffu, best, o); int oi = __shfl_down_sync(0xffffffffu, bi, o);
+        if (ov > best) { best = ov; bi = oi; }
+    }
+    if (lane == 0) { sv[warp] = best; si[warp] = bi; }
+    __syncthreads();
+    if (tid == 0) { float bv = sv[0]; int bx = si[0]; for (int q = 1; q < 32; q++) if (sv[q] > bv) { bv = sv[q]; bx = si[q]; } gbv = bv; gbi = bx; }
+    __syncthreads();
+    int bestidx = gbi; float bv = gbv;
+    float s2 = -1e30f;
+    for (int i = tid; i < n; i += blockDim.x) { if (i == bestidx) continue; float v = x[i]; if (v > s2) s2 = v; }
+    for (int o = 16; o > 0; o >>= 1) { float ov = __shfl_down_sync(0xffffffffu, s2, o); if (ov > s2) s2 = ov; }
+    if (lane == 0) sv[warp] = s2;
+    __syncthreads();
+    if (tid == 0) { float b2 = -1e30f; for (int q = 0; q < 32; q++) if (sv[q] > b2) b2 = sv[q]; tokout[row] = vocab[bestidx]; margin[row] = bv - b2; }
+}
+
+static void ld_alloc(LdCtx& C) {
+    CK(cudaMalloc(&C.ctxring, (size_t)LD_WIN * LD_D * 2));
+    CK(cudaMalloc(&C.kring, (size_t)3 * LD_WIN * 512 * 2));
+    CK(cudaMalloc(&C.vring, (size_t)3 * LD_WIN * 512 * 2));
+    CK(cudaMalloc(&C.b_x, (size_t)16 * LD_I * 2));
+    CK(cudaMalloc(&C.b_x2, (size_t)16 * LD_D * 2));
+    CK(cudaMalloc(&C.b_act, (size_t)16 * LD_I * 2));
+    CK(cudaMalloc(&C.qb, (size_t)16 * LD_D * 2));
+    CK(cudaMalloc(&C.kb, (size_t)16 * 512 * 2));
+    CK(cudaMalloc(&C.vb, (size_t)16 * 512 * 2));
+    CK(cudaMalloc(&C.ob, (size_t)16 * LD_D * 2));
+    CK(cudaMalloc(&C.hout, (size_t)16 * LD_D * 2));
+    CK(cudaMalloc(&C.h, (size_t)16 * LD_D * 4));
+    CK(cudaMalloc(&C.f_fc, (size_t)16 * LD_D * 4));
+    CK(cudaMalloc(&C.f_q, (size_t)16 * LD_D * 4));
+    CK(cudaMalloc(&C.f_k, (size_t)16 * 512 * 4));
+    CK(cudaMalloc(&C.f_v, (size_t)16 * 512 * 4));
+    CK(cudaMalloc(&C.f_o, (size_t)16 * LD_D * 4));
+    CK(cudaMalloc(&C.f_g, (size_t)16 * LD_I * 4));
+    CK(cudaMalloc(&C.f_u, (size_t)16 * LD_I * 4));
+    CK(cudaMalloc(&C.f_logits, (size_t)16 * LD_VD * 4));
+    CK(cudaMalloc(&C.dev_tok, 32));
+    CK(cudaMalloc(&C.dev_margin, 32));
+    CK(cudaMalloc(&C.a_dev, 4)); CK(cudaMalloc(&C.anc_dev, 4));
+    float hinv[64];
+    for (int j = 0; j < 64; j++) hinv[j] = (float)(1.0 / pow(10000.0, (2.0 * j) / 128.0));
+    CK(cudaMalloc(&g_ld_invf, 64 * 4));
+    CK(cudaMemcpy(g_ld_invf, hinv, 64 * 4, cudaMemcpyHostToDevice));
+}
+
+static inline void ldmm(LdCtx& C, const W4& w4, const bf16* wbf, const void* x, float* y, int n, int k, int m, cudaStream_t st) {
+    if (C.quant) g_gemv_s(w4.dq, w4.ds, n, k, x, y, m, (void*)st);
+    else g16((const bf16*)x, wbf, y, n, k, st);
+}
+static void ld_encode(LdCtx& C, int from, int n, cudaStream_t st) {
+    for (int off = 0; off < n; off += 16) {
+        int T = n - off; if (T > 16) T = 16;
+        k_ld_taps_norm<<<16, 256, 0, st>>>(g_feat, from + off, T, C.b_x);
+        ldmm(C, C.fc4, C.fc, C.b_x, C.f_fc, LD_D, LD_I, 16, st);
+        k_ld_ctx_norm<<<16, 256, 0, st>>>(C.f_fc, C.hnorm, from + off, T, C.ctxring, C.b_x2);
+        for (int l = 0; l < 3; l++) {
+            ldmm(C, C.L[l].wk4, C.L[l].wk, C.b_x2, C.f_k, 512, LD_D, 16, st);
+            ldmm(C, C.L[l].wv4, C.L[l].wv, C.b_x2, C.f_v, 512, LD_D, 16, st);
+            k_ld_kvprep<<<dim3(4, 16), 128, 0, st>>>(C.f_k, C.f_v, C.L[l].knorm, g_ld_invf, from + off, T,
+                                                     C.kring + (size_t)l * LD_WIN * 512, C.vring + (size_t)l * LD_WIN * 512);
+        }
+    }
+}
+
+static void ld_draft(LdCtx& C, bf16* embed, cudaStream_t st) {
+    k_ld_init<<<16, 256, 0, st>>>(embed, C.anc_dev, C.gain, C.ctxring, C.a_dev, C.maskbuf, C.h);
+    for (int l = 0; l < 3; l++) {
+        LdLayer& L = C.L[l];
+        k_ld_rmsw<<<16, 256, 0, st>>>(C.h, L.n1, C.b_x2, 8);
+        ldmm(C, L.wq4, L.wq, C.b_x2, C.f_q, LD_D, LD_D, 8, st);
+        ldmm(C, L.wk4, L.wk, C.b_x2, C.f_k, 512, LD_D, 8, st);
+        ldmm(C, L.wv4, L.wv, C.b_x2, C.f_v, 512, LD_D, 8, st);
+        k_ld_qkvprep<<<dim3(20, 8), 128, 0, st>>>(C.f_q, C.f_k, C.f_v, L.qnorm, L.knorm, g_ld_invf, C.a_dev, C.qb, C.kb, C.vb);
+        k_ld_attn<<<16, 256, 0, st>>>(C.qb, C.kb, C.vb, C.kring + (size_t)l * LD_WIN * 512,
+                                      C.vring + (size_t)l * LD_WIN * 512, C.a_dev, 8, C.ob);
+        ldmm(C, L.wo4, L.wo, C.ob, C.f_o, LD_D, LD_D, 8, st);
+        k_ld_addh<<<8, 256, 0, st>>>(C.h, C.f_o);
+        k_ld_rmsw<<<16, 256, 0, st>>>(C.h, L.n2, C.b_x2, 8);
+        ldmm(C, L.wgate4, L.wgate, C.b_x2, C.f_g, LD_I, LD_D, 8, st);
+        ldmm(C, L.wup4, L.wup, C.b_x2, C.f_u, LD_I, LD_D, 8, st);
+        k_ld_glu<<<16, 256, 0, st>>>(C.f_g, C.f_u, C.b_act);
+        ldmm(C, L.wdown4, L.wdown, C.b_act, C.f_o, LD_D, LD_I, 8, st);
+        k_ld_addh<<<8, 256, 0, st>>>(C.h, C.f_o);
+    }
+    k_ld_rmsw<<<16, 256, 0, st>>>(C.h, C.fnorm, C.hout, 8);
+    ldmm(C, C.head4, C.head, C.hout, C.f_logits, LD_VD, LD_D, 8, st);
+    k_ld_argmax<<<8, 1024, 0, st>>>(C.f_logits, LD_VD, C.dev_tok, C.vocab, C.dev_margin);
+}
