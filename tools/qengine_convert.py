@@ -35,6 +35,9 @@ Implemented (this version):
            tensors equal to the base's source keep the official (calibrated) bytes, changed ones are RTN'd into the
            base's own format (numpy, any OS); the base is checked against the manifest first (sha256 of its files;
            --trust-base skips it)
+  fast   LFM3-1.7B BF16 -> lfm3:int4: RTN symmetric INT4 g128 (per-group clip search) of every layer projection
+           (q27:int4 layer layout: I32 packed, BF16 scales, I64 weight_shape); embeddings, lm_head (a copy of the
+           tied embedding), norms and depthwise conv weights stay BF16; numpy, CPU, any OS
   LoRA   --lora DIR: a PEFT LoRA adapter (adapter_config.json + adapter_model.safetensors) merged into the BF16 --src
            (the base model) accumulated in fp64 and rounded to bf16 once, then the fast mode: only the touched units are quantized
            again. Plain modules, fused-expert target_parameters, rsLoRA, rank / alpha patterns; DoRA, a LoRA on the

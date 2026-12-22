@@ -21,6 +21,7 @@ import time
 
 import numpy as np
 
+from . import rtn, spec
 from .sources import (Refused, Resolver, exact_check, foreign, load_qconfig, method_of, quantized_modules, read)
 from .st import ESIZE, NP, FormatError, Source, Writer, bf16_to_f32, f32_to_bf16, read_header, to_f32
 from .targets import convert_scales, dequant_bf16, verify_linear, write_linear
@@ -31,7 +32,7 @@ F32_OK = (".A_log", ".dt_bias", ".k_scale", ".v_scale")
 OUT_FILES = ("model.safetensors", "model_mtp.safetensors", "model_mtp_ft.safetensors", "token_rank.bin", "config.json",
              "qengine_import.json", "qengine_convert.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json",
              "chat_template.jinja", "preprocessor_config.json", "processor_config.json", "video_preprocessor_config.json",
-             "vocab.json", "merges.txt")
+             "vocab.json", "merges.txt", "special_tokens_map.json", "LICENSE")
 # the DFlash2 drafter the 27B engine runs (src/models/q27/drafter.cpp kTapLayers, kDflHid)
 DFLASH_TAPS, DFLASH_HIDDEN = [5, 19, 33, 47, 61], 5120
 
@@ -161,7 +162,85 @@ class Qwen4_35B(QwenFlashNext):
 
 QwenFlashNext.LAYERS, QwenFlashNext.NGRAM_ROWS, QwenFlashNext.PLE_DIM = 48, 2500012, 160
 
-FAMILIES = {"qwen38-27b": Qwen38_27B, "qwen38-flash-next": QwenFlashNext, "qwen4-35b": Qwen4_35B}
+
+# ---------------------------------------------------------------- LFM3-1.7B (dense conv / attention hybrid)
+class Lfm3_17B:
+    """LFM3-1.7B (model_type lfm3): flat config (no text_config), 24 layers of short conv or attention, a dense FFN
+    (feed_forward.w1 / w2 / w3), sandwich norms; source tensor names are kept as they are (model.layers.*)."""
+    name = "lfm3-1.7b"
+    H, I, L, NQ, NKV, HD, VOCAB, CONV_L = 2048, 7680, 24, 16, 4, 128, 128000, 7
+    # the layer projections the lfm3:int4 format runs INT4 g128 (symmetric RTN from BF16)
+    ATTN = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "self_attn.gate_proj")
+    CONV = ("conv.in_proj", "conv.out_proj")
+    MLP = ("feed_forward.w1", "feed_forward.w2", "feed_forward.w3")
+    LAYER_TYPES = ("conv", "full_attention", "sliding_attention")
+
+    def check_config(self, cfg):
+        """the checks of the lfm3-1.7b family: dimensions, layer types, required fields; returns the text config"""
+        t = cfg.get("text_config") or cfg
+        mt = str(cfg.get("model_type") or t.get("model_type") or "")
+        if not mt.startswith("lfm3"):
+            raise Refused(f"config.json: model_type {mt!r} is not lfm3")
+        need = ("hidden_size", "intermediate_size", "num_hidden_layers", "num_attention_heads",
+                "num_key_value_heads", "head_dim", "vocab_size", "layer_types", "norm_eps",
+                "conv_L_cache", "tie_word_embeddings")
+        miss = sorted(k for k in need if k not in t)
+        if miss:
+            raise Refused(f"config.json: {', '.join(miss)} missing (not an LFM3-1.7B config)")
+        bad = []
+        got = (t["hidden_size"], t["intermediate_size"], t["num_hidden_layers"], t["num_attention_heads"],
+               t["num_key_value_heads"], t["head_dim"], t["vocab_size"], t["conv_L_cache"])
+        want = (self.H, self.I, self.L, self.NQ, self.NKV, self.HD, self.VOCAB, self.CONV_L)
+        if got != want:
+            bad.append(f"dims hidden {t['hidden_size']} / intermediate {t['intermediate_size']} / layers "
+                       f"{t['num_hidden_layers']} / q heads {t['num_attention_heads']} / kv heads "
+                       f"{t['num_key_value_heads']} / head_dim {t['head_dim']} / vocab {t['vocab_size']} / "
+                       f"conv_L_cache {t['conv_L_cache']} (lfm3-1.7b is {want})")
+        lt = t["layer_types"]
+        if not isinstance(lt, list) or len(lt) != t["num_hidden_layers"]:
+            bad.append("layer_types (length != num_hidden_layers)")
+        elif any(x not in self.LAYER_TYPES for x in lt):
+            bad.append("layer_types values (conv / full_attention / sliding_attention)")
+        if t["num_attention_heads"] % t["num_key_value_heads"]:
+            bad.append("head grouping")
+        if bad:
+            raise Refused(f"config.json: unsupported by the LFM3-1.7B family: {', '.join(bad)}")
+        return t
+
+    def module_dims(self, t):
+        """suffix -> (N, K) of every quantized Linear (nn.Linear orientation)"""
+        H, I_, nq, nkv, hd = t["hidden_size"], t["intermediate_size"], t["num_attention_heads"], \
+            t["num_key_value_heads"], t["head_dim"]
+        return {"self_attn.q_proj": (nq * hd, H), "self_attn.k_proj": (nkv * hd, H),
+                "self_attn.v_proj": (nkv * hd, H), "self_attn.o_proj": (H, nq * hd),
+                "self_attn.gate_proj": (nq, H), "conv.in_proj": (3 * H, H), "conv.out_proj": (H, H),
+                "feed_forward.w1": (I_, H), "feed_forward.w2": (H, I_), "feed_forward.w3": (I_, H)}
+
+    def modules(self, t):
+        """names of every module the lfm3:int4 format stores quantized (source naming)"""
+        out = []
+        for i, lt in enumerate(t["layer_types"]):
+            p = f"model.layers.{i}."
+            out += [p + m for m in (self.CONV if lt == "conv" else self.ATTN) + self.MLP]
+        return out
+
+    def static_tensors(self, t):
+        """non-quantized BF16 tensors (embeddings, norms, depthwise conv weights) name -> shape; lm_head apart"""
+        H, V, hd, L = t["hidden_size"], t["vocab_size"], t["head_dim"], t["conv_L_cache"]
+        out = {"model.embed_tokens.weight": (V, H), "model.embedding_norm.weight": (H,)}
+        for i, lt in enumerate(t["layer_types"]):
+            p = f"model.layers.{i}."
+            for nm in ("operator_norm.weight", "ffn_norm.weight", "post_operator_norm.weight", "post_ffn_norm.weight"):
+                out[p + nm] = (H,)
+            if lt == "conv":
+                out[p + "conv.conv.weight"] = (H, 1, L)
+            else:
+                out[p + "self_attn.q_norm.weight"] = (hd,)
+                out[p + "self_attn.k_norm.weight"] = (hd,)
+        return out
+
+
+FAMILIES = {"qwen38-27b": Qwen38_27B, "qwen38-flash-next": QwenFlashNext, "qwen4-35b": Qwen4_35B, "lfm3-1.7b": Lfm3_17B}
 
 
 def flash_family(src_dir):
@@ -732,3 +811,176 @@ def check_27b(out, src, n=8):
     if M is not None:
         M.close()
     return res
+
+
+# ---------------------------------------------------------------- LFM3-1.7B BF16 -> lfm3:int4 pipeline
+def plan_lfm3(src):
+    """read and check an LFM3-1.7B BF16 checkpoint before any byte is written: plan dict or Refused"""
+    fam = Lfm3_17B()
+    cfg_p = os.path.join(src, "config.json")
+    if not os.path.exists(cfg_p):
+        raise Refused(f"{src}: no config.json")
+    cfg = _json(cfg_p)
+    t = fam.check_config(cfg)
+    try:
+        S = Source(src)
+    except FormatError as ex:
+        raise Refused(str(ex)) from None
+    if quantized_modules(S) or foreign(S):
+        raise Refused(f"{src}: quantized tensors in the source: lfm3:int4 reads a BF16 checkpoint (the converter "
+                      "quantizes from BF16 and does not repack a quantized export)")
+    dims = fam.module_dims(t)
+    static = fam.static_tensors(t)
+    quant, miss, notes = [], [], []
+    for m in fam.modules(t):
+        suf = m.split(".", 3)[3]
+        N, K = dims[suf]
+        sn = m + ".weight"
+        if sn not in S:
+            miss.append(sn)
+            continue
+        if S.shape(sn) != (N, K):
+            raise Refused(f"{sn}: shape {list(S.shape(sn))}, [{N}, {K}] expected")
+        d = S.dtype(sn)
+        if d not in ("BF16", "F16", "F32"):
+            raise Refused(f"{sn}: {d}, a 16-bit float weight expected (BF16 source)")
+        if d != "BF16":
+            notes.append(f"{sn}: {d} -> float32 -> INT4 RTN")
+        quant.append((m, N, K))
+    plain, plain_conv = {}, []
+    for name, shp in static.items():
+        if name not in S:
+            miss.append(name)
+            continue
+        if S.shape(name) != shp:
+            raise Refused(f"{name}: shape {list(S.shape(name))}, {list(shp)} expected")
+        d = S.dtype(name)
+        if d not in ("BF16", "F16", "F32"):
+            raise Refused(f"{name}: {d}, BF16 expected")
+        if d != "BF16":
+            plain_conv.append(name)
+            notes.append(f"{name}: {d} -> BF16")
+        plain[name] = name
+    from_embed = False
+    if "lm_head.weight" in S:
+        lm_src = "lm_head.weight"
+        if S.shape(lm_src) != (t["vocab_size"], t["hidden_size"]):
+            raise Refused(f"{lm_src}: shape {list(S.shape(lm_src))}, "
+                          f"[{t['vocab_size']}, {t['hidden_size']}] expected")
+        if S.dtype(lm_src) not in ("BF16", "F16", "F32"):
+            raise Refused(f"{lm_src}: {S.dtype(lm_src)}, BF16 expected")
+        if S.dtype(lm_src) != "BF16":
+            plain_conv.append(lm_src)
+    else:
+        from_embed = True
+        lm_src = "model.embed_tokens.weight"
+        notes.append("lm_head: the source has no lm_head.weight (tie_word_embeddings true): lm_head.weight is "
+                     "written as a BF16 copy of model.embed_tokens.weight")
+    expected = set(plain) | {m + ".weight" for m, _, _ in quant}
+    if not from_embed:
+        expected.add("lm_head.weight")
+    extra = sorted(set(S.where) - expected)
+    if extra:
+        raise Refused(f"{src}: {len(extra)} tensor(s) the LFM3-1.7B layout does not place, e.g. "
+                      f"{', '.join(extra[:4])}")
+    if miss:
+        raise Refused(f"{src}: {len(miss)} expected tensor(s) missing, e.g. {', '.join(miss[:4])}")
+    return {"fam": fam, "cfg": cfg, "t": t, "S": S, "quant": quant, "plain": plain, "plain_conv": plain_conv,
+            "lm_head": {"src": lm_src, "from_embed": from_embed, "dtype": S.dtype(lm_src)}, "notes": notes}
+
+
+def import_lfm3(src, out, source_id=None, force=False):
+    """the LFM3-1.7B BF16 -> lfm3:int4 conversion: RTN symmetric INT4 g128 (per-group clip search), BF16
+    embeddings / lm_head / norms / depthwise conv weights, single model.safetensors; returns the check record"""
+    t0 = time.time()
+    P = plan_lfm3(src)
+    fam, S, t = P["fam"], P["S"], P["t"]
+    for n in P["notes"][:5]:
+        log("note:", n)
+    log(f"source {src}: BF16, {len(P['quant'])} layer projections -> RTN INT4 g128, "
+        f"{len(P['plain']) + 1} BF16 tensors")
+    _prepare_out(out, force)
+    try:
+        shapes = {m: (N, K) for m, N, K in P["quant"]}
+        entries = []
+        for m, N, K in P["quant"]:
+            entries.append((m + ".weight_packed", "I32", (N, K // 8), (m, "packed")))
+            entries.append((m + ".weight_scale", "BF16", (N, K // 128), (m, "scale")))
+            entries.append((m + ".weight_shape", "I64", (2,), (m, "shape")))
+        for on, sn in P["plain"].items():
+            entries.append((on, "BF16", S.shape(sn), (sn, "plain")))
+        entries.append(("lm_head.weight", "BF16", (t["vocab_size"], t["hidden_size"]),
+                        (P["lm_head"]["src"], "plain")))
+        order = {d: i for i, d in enumerate(["BOOL", "U8", "I8", "F8_E5M2", "F8_E4M3", "I16", "U16", "F16",
+                                             "BF16", "I32", "U32", "F32", "F64", "I64", "U64"])}
+        entries.sort(key=lambda e: (-order[e[1]], e[0]))
+        scales, errs = {}, []
+        w = Writer(os.path.join(out, "model.safetensors"),
+                   [(n, d, list(sh), math.prod(sh) * ESIZE[d]) for n, d, sh, _ in entries],
+                   {"format": "pt", "qengine": "tools/qengine_convert.py"})
+        try:
+            for i, (name, d, sh, (key, kind)) in enumerate(entries):
+                if kind == "shape":
+                    N, K = shapes[key]
+                    w.put(name, (np.array([N, K], dtype=np.int64), "I64"))
+                elif kind == "packed":
+                    sm = key + ".weight"
+                    w32 = to_f32(S.get(sm), S.dtype(sm))
+                    packed, scale = rtn.int4(w32, "BF16")
+                    deq = spec.int4_g128(packed, scale, "BF16")
+                    err = rtn.rel_err(w32, deq)
+                    if not np.isfinite(err) or err > 0.2:
+                        raise Refused(f"{key}: RTN INT4 relative error {err:.3g} exceeds the 0.2 bound")
+                    errs.append(err)
+                    scales[key] = scale
+                    w.put(name, (packed, "I32"))
+                elif kind == "scale":
+                    w.put(name, (np.ascontiguousarray(scales.pop(key)), "BF16"))
+                else:
+                    dt = S.dtype(key)
+                    if dt == "BF16":
+                        w.put_chunks(name, [S.raw(key)])
+                    else:
+                        w.put(name, (f32_to_bf16(to_f32(S.get(key), dt)), "BF16"))
+                if i % 100 == 99:
+                    log(f"model.safetensors: {i + 1}/{len(entries)} tensors")
+            w.close()
+        except BaseException:
+            w.abort()
+            raise
+        log(f"model.safetensors: {len(entries)} tensors")
+        # ---- config: the source's, quantization_config in the compressed-tensors form the server reads
+        cfg = json.loads(json.dumps(P["cfg"]))
+        grp = {"targets": ["Linear"], "input_activations": None, "output_activations": None,
+               "format": "pack-quantized",
+               "weights": {"num_bits": 4, "type": "int", "symmetric": True, "strategy": "group", "group_size": 128,
+                           "dynamic": False, "actorder": None, "observer": None, "observer_kwargs": {},
+                           "block_structure": None, "scale_dtype": None, "zp_dtype": None}}
+        ign = ["lm_head", "re:.*embed_tokens$", "re:.*_norm$", "re:.*\\.conv\\.conv$"]
+        cfg["quantization_config"] = {"quant_method": "compressed-tensors", "format": "pack-quantized",
+                                      "quantization_status": "compressed", "config_groups": {"group_0": grp},
+                                      "ignore": ign, "kv_cache_scheme": None}
+        with open(os.path.join(out, "config.json"), "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=2)
+        copied = {}
+        for f in ("generation_config.json", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json",
+                  "chat_template.jinja", "LICENSE"):
+            p = os.path.join(src, f)
+            if os.path.exists(p):
+                shutil.copyfile(p, os.path.join(out, f))
+                copied[f] = src
+        qstat = {"modules_checked": len(errs),
+                 "rel_err_mean": round(float(np.mean(errs)), 6) if errs else 0.0,
+                 "rel_err_max": round(float(np.max(errs)), 6) if errs else 0.0, "bound": 0.2}
+        rec = {"tool": "tools/qengine_convert.py (tools/qformats)",
+               "source": {"dir": os.path.basename(os.path.normpath(os.path.abspath(src))), "id": source_id},
+               "target": "LFM3-1.7B INT4 single file (weight_packed int32, BF16 scales, group 128)",
+               "quantized_modules": len(P["quant"]), "rtn_check": qstat,
+               "lm_head": "source" if not P["lm_head"]["from_embed"] else
+               "copy of model.embed_tokens.weight (tied source)",
+               "tokenizer_files": copied, "config_notes": P["notes"],
+               "seconds": round(time.time() - t0, 1)}
+        log(f"done: {out} ({rec['seconds']} s)")
+        return rec
+    finally:
+        S.close()

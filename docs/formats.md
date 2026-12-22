@@ -2,7 +2,7 @@
 
 Back to the [README](../README.md).
 
-This page describes the files QEngine reads for Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B, so that other tools
+This page describes the files QEngine reads for Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B-A3B and LFM3-1.7B, so that other tools
 can write them and other engines can read them. It is format version 1.
 
 The normative code is the numpy reference decoder in `tools/qformats/spec.py`.
@@ -30,6 +30,17 @@ Words used here:
 | `model_mtp_ft.safetensors` | an MTP head tuned on the base trunk; optional, used only when its tensor names and shapes match `model_mtp.safetensors` (a packed projection counts by its unpacked name and shape) |
 | `token_rank.bin` | the draft vocabulary (below); optional |
 | `config.json` | the Hugging Face config; `quantization_config` in compressed-tensors `pack-quantized` form |
+
+### LFM3-1.7B
+
+| file | content |
+|---|---|
+| `model.safetensors` | the whole trunk in one file (single-file layout like the 27B): BF16 `model.embed_tokens.weight` [V, H], `model.embedding_norm.weight` [H], `lm_head.weight` [V, H] (a BF16 copy of `embed_tokens` when the source ties them), the per-layer norms (`model.layers.L.{operator_norm,ffn_norm,post_operator_norm,post_ffn_norm}.weight` [H], attention `q_norm` / `k_norm` [head_dim]), the depthwise conv weights of conv layers (`model.layers.L.conv.conv.weight` [H, 1, conv_L_cache], BF16), and the INT4 layer projections below |
+| `config.json` | the Hugging Face config (flat, `model_type` `lfm3`), `quantization_config` in compressed-tensors `pack-quantized` form |
+
+The source tensor names are kept as they are (flat config: no `model.language_model.` prefix). Embeddings, lm_head, norms
+and the depthwise conv weights stay BF16; every Linear of the trunk is INT4 g128 (BF16 scales, `weight_shape` [N, K],
+the 27B layer layout).
 
 ### Flash family (Qwen3.8-Flash-Next, Qwen4-35B-A3B)
 
@@ -68,7 +79,7 @@ miss the n-gram table; `qengine_convert.py index DIR --out FILE` (or `--write`) 
 
 ## INT4 g128
 
-Used for: 27B layer projections; Flash-family routed experts (checkpoints A, B, Flash-Next), shared experts, GDN and PLE
+Used for: 27B layer projections; LFM3-1.7B layer projections; Flash-family routed experts (checkpoints A, B, Flash-Next), shared experts, GDN and PLE
 projections when quantized, and the MTP block in `mtp-int4.safetensors`.
 
 | tensor | dtype | shape |
@@ -85,8 +96,13 @@ Scale dtype by class:
 | class | scale |
 |---|---|
 | 27B layer projections | BF16 |
+| LFM3-1.7B layer projections | BF16 |
 | Flash routed experts, shared expert (trunk and MTP) | F16 |
 | Flash GDN `in_proj_qkv` / `in_proj_z` / `out_proj`, PLE `key_proj` / `value_proj`, MTP attention and `fc_*` | BF16 |
+
+LFM3-1.7B projects (all with `weight_shape` [N, K]): conv layers `conv.in_proj` [3H, H] and `conv.out_proj` [H, H];
+attention layers `self_attn.q_proj` [nq x head_dim, H], `k_proj` and `v_proj` [nkv x head_dim, H], `o_proj`
+[H, nq x head_dim], `gate_proj` [nq, H]; every layer `feed_forward.w1` [I, H], `w2` [H, I], `w3` [I, H].
 
 Stacked experts: `mlp.experts.gate_up_proj` is `[E, 2I, H]` with the gate rows first, then the up rows;
 `mlp.experts.down_proj` is `[E, H, I]`. The shared expert uses the same gate-then-up stacking in

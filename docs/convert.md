@@ -14,10 +14,11 @@ What it converts today:
 | Qwen4-35B-A3B BF16 fine-tune (full fine-tune, abliteration, merge) | `qwen4:a-kf` (default), `qwen4:a`, `qwen4:a-int6`, `qwen4:b` | fast or quality |
 | Qwen4-35B-A3B BF16 base + a PEFT LoRA adapter (`--lora`) | the same | fast or quality |
 | Qwen3.8-27B W4A16 export (GPTQ v1, AutoRound, compressed-tensors; 4-bit symmetric, group 128) | `q27:int4`, `q27:int8` | exact |
+| LFM3-1.7B BF16 checkpoint | `lfm3:int4` (default) | fast (RTN INT4 g128) |
 | Qwen3.8-Flash-Next AutoRound W4A16 export (Intel layout) | `qfn:d2`, `qfn:int4` | exact |
 | Qwen4-35B-A3B AutoRound / GPTQ W4A16 export, a quantized MTP layer included | `qwen4:w4a16` (default for such a source) | exact |
 
-Not yet: BF16 fine-tunes of Qwen3.8-27B and Qwen3.8-Flash-Next, the other engines' models. They are refused by name, before anything is written. `qengine_convert.py targets` lists the targets; it also
+Not yet: BF16 fine-tunes of Qwen3.8-27B and Qwen3.8-Flash-Next, the other engines' models. They are refused by name, before anything is written. A quantized LFM3 export is refused too: the LFM3 path reads BF16 and RTN-quantizes its layer projections (INT4 g128, symmetric, per-group clip search), writes `lm_head.weight` as a BF16 copy of `embed_tokens` when the source ties them, and copies the tokenizer files, chat template and LICENSE; embeddings, lm_head, norms and depthwise conv weights stay BF16. `qengine_convert.py targets` lists the targets; it also
 shows `qwen4:a-nf4`, which has no official release: it needs an A-NF4 base you built yourself, with its manifest.
 
 The file formats themselves are in [Checkpoint formats](formats.md).

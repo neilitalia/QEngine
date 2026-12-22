@@ -36,7 +36,8 @@ import time
 import numpy as np
 
 from . import delta, lora, spec, srcview
-from .families import OUT_FILES, QwenFlashNext, Qwen38_27B, Qwen4_35B, import_27b, plan_27b
+from .families import (OUT_FILES, Lfm3_17B, QwenFlashNext, Qwen38_27B, Qwen4_35B, import_27b, import_lfm3,
+                       plan_27b, plan_lfm3)
 from .sources import Refused, load_qconfig, method_of, read_gptq_v1
 from .st import FormatError, Source, read_header, tensor_files
 from .targets import convert_scales
@@ -69,8 +70,12 @@ TARGETS = {
                     "desc": "Qwen4 A-NF4: NF4 experts, BF16 dense"},
     "qwen4:b": {"family": "qwen4-35b", "modes": ("fast", "quality"), "recipe": "qwen4-int4", "experts": "int4", "official": "bpx03/Qwen4-35B-A3B-INT4-DenseINT4-QEngine",
                 "desc": "Qwen4 B: INT4 experts, INT4 dense trunk"},
+    "lfm3:int4": {"family": "lfm3-1.7b", "bits": 4, "modes": ("fast",),
+                  "desc": "LFM3-1.7B INT4 g128 single file (the q27:int4 layout: I32 packed, BF16 scales, weight_shape; "
+                          "BF16 embeddings / lm_head / norms / conv weights); BF16 source, RTN with clip search"},
 }
-DEFAULT_TARGET = {"qwen38-27b": "q27:int4", "qwen38-flash-next": "qfn:d2", "qwen4-35b": "qwen4:a-kf"}
+DEFAULT_TARGET = {"qwen38-27b": "q27:int4", "qwen38-flash-next": "qfn:d2", "qwen4-35b": "qwen4:a-kf",
+                  "lfm3-1.7b": "lfm3:int4"}
 DEFAULT_TARGET_W4A16 = {"qwen4-35b": "qwen4:w4a16"}  # a W4A16 source's default where the BF16 default is fast-only
 
 BF16_PENDING = ("a 16-bit (BF16) source of this family needs the fast / quality modes, which this version implements for "
@@ -84,8 +89,12 @@ INPUT_PATHS = {
     ("qwen38-27b", "bf16"): BF16_PENDING,
     ("qwen38-flash-next", "bf16"): BF16_PENDING,
     ("qwen4-35b", "bf16"): None,
+    ("lfm3-1.7b", "bf16"): None,
+    ("lfm3-1.7b", "w4a16"): "LFM3-1.7B converts from a BF16 checkpoint to lfm3:int4 (RTN INT4 g128); a quantized "
+                            "LFM3 export has no reader",
 }
-FAMILY_OF_TYPE = (("qwen4_moe", Qwen4_35B), ("qwen4_exp", QwenFlashNext), ("qwen3_5", Qwen38_27B))
+FAMILY_OF_TYPE = (("qwen4_moe", Qwen4_35B), ("qwen4_exp", QwenFlashNext), ("qwen3_5", Qwen38_27B),
+                  ("lfm3", Lfm3_17B))
 # options only --mode quality reads (opts key, flag): refused in the other modes, never ignored (review M2 of R6)
 QUALITY_OPTS = (("calib", "--calib"), ("hessians", "--hessians"), ("device", "--device"), ("work", "--work"),
                 ("keep_work", "--keep-work"), ("threads", "--threads"), ("ref_python", "--ref-python"))
@@ -155,7 +164,8 @@ def family_of(src):
         if mt.startswith(pre):
             return cls(), cfg
     raise Refused(f"config.json model_type {mt!r}: no family adapter (supported: Qwen3.8-27B qwen3_5, Qwen3.8-Flash-Next "
-                  "qwen4_exp, Qwen4-35B-A3B qwen4_moe); other architectures, pruned or merged models are not converted")
+                  "qwen4_exp, Qwen4-35B-A3B qwen4_moe, LFM3-1.7B lfm3); other architectures, pruned or merged models are "
+                  "not converted")
 
 
 def source_kind(src):
@@ -326,6 +336,33 @@ def plan_q27(P, src, target, defaulted=False, kv_from=None, mtp_packed=True):
     p["S"].close()
     if p["mtp_src"] is not None:
         p["mtp_src"].close()
+    return p
+
+
+# ---------------------------------------------------------------- LFM3-1.7B (BF16 -> RTN INT4)
+def plan_lfm3_target(P, src, target, opts):
+    try:
+        p = plan_lfm3(src)
+    except Refused as ex:
+        P.refuse(str(ex))
+        return None
+    P.source.update({"format": "bf16"})
+    n = len(p["quant"])
+    P.add("layer projections (attention, conv, feed-forward)", n, "BF16",
+          "rtn-int4 (symmetric g128, per-group clip search)",
+          "I32 weight_packed + BF16 weight_scale + I64 weight_shape",
+          "RTN quantized from BF16 (numpy, CPU)", lossless=False)
+    conv_n = len(p["plain_conv"]) + (1 if (p["lm_head"]["dtype"] != "BF16" and p["lm_head"]["from_embed"]) else 0)
+    note = ("embeddings stay BF16; lm_head.weight is a BF16 copy of model.embed_tokens.weight (tied source)"
+            if p["lm_head"]["from_embed"] else "embeddings and lm_head stay BF16")
+    P.add("BF16 passthrough (embeddings, lm_head, norms, conv weights)", len(p["plain"]) + 1 - conv_n, "BF16",
+          "passthrough", "BF16", note, lossless=True)
+    if conv_n:
+        P.add("other tensors in F16 / F32", conv_n, "F16 / F32", "cast-bf16", "BF16", "rounded once to bf16")
+    for nn in p["notes"]:
+        if nn not in P.notes:
+            P.notes.append(nn)
+    p["S"].close()
     return p
 
 
@@ -1135,6 +1172,10 @@ def make_plan(src, target=None, mode="auto", opts=None):
             plan_q27(P, src, target, defaulted, kv_from=opts.get("kv_from"), mtp_packed=not opts.get("mtp_dequant"))
             if not P.refusals:
                 P.backend = ("27b", {})
+        elif fam.name == "lfm3-1.7b":
+            plan_lfm3_target(P, src, target, opts)
+            if not P.refusals:
+                P.backend = ("lfm3", {})
         elif kind == "bf16":
             plan_fast(P, src, target, fam, cfg, opts, quality=mode == "quality")
         else:
@@ -1228,6 +1269,7 @@ def record(P, opts, backend_rec=None, seconds=None):
         "drafter": None,
         "backend": {"27b": "families.import_27b (tools/import_checkpoint.py)",
                     "flash": "tools/convert_flash_next.py",
+                    "lfm3": "families.import_lfm3 (tools/qformats)",
                     "delta": "qformats.delta (fast mode, delta reuse)"}[P.backend[0]],
     }
     if backend_rec:
@@ -1247,7 +1289,7 @@ def generated_config(cfg, rec):
     cfg = json.loads(json.dumps(cfg))
     cfg["qengine_checkpoint"] = rec["checkpoint_id"]
     cfg.pop("qengine_quant_calibrated", None)
-    if rec["family"] == "qwen38-27b":
+    if rec["family"] in ("qwen38-27b", "lfm3-1.7b"):
         # the compressed-tensors form the server reads (server/assets.py weight_bits): kept as the import writes it
         return cfg
     classes = {}
@@ -1376,7 +1418,7 @@ def convert(P, out, opts=None, log=print):
     out = os.path.abspath(out)
     t0 = time.time()
     kind, data = P.backend
-    force = bool(opts.get("force") and kind == "27b")
+    force = bool(opts.get("force") and kind in ("27b", "lfm3"))
     if os.path.isdir(out) and os.listdir(out) and not force:
         raise Refused(f"{out} is not empty: pick a new --out (--force: a 27B import replaces its own files there)")
     if os.path.exists(out) and not os.path.isdir(out):
@@ -1399,6 +1441,13 @@ def convert(P, out, opts=None, log=print):
                                        (brec.get("tokenizer_files") or {}).items()}
             P.borrowed["extras"] = brec.get("extras")
             P.borrowed["verified_bitexact"] = len(brec.get("verified") or [])
+        elif kind == "lfm3":
+            brec = import_lfm3(P.src, part, source_id=opts.get("source_id"), force=True)
+            bname = None
+            extra["rtn_check"] = brec.get("rtn_check")
+            extra["lm_head"] = brec.get("lm_head")
+            P.borrowed["tokenizer"] = {f: os.path.basename(os.path.normpath(d)) for f, d in
+                                       (brec.get("tokenizer_files") or {}).items()}
         elif kind == "flash":
             for argv, xenv in flash_steps(P, part, opts):
                 log("backend: " + " ".join(f"{k}={v}" for k, v in xenv.items() if k != "QE_W8Q") +

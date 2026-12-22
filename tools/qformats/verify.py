@@ -3,7 +3,7 @@ reference decoders of spec.py. CPU, numpy; reads headers of every file and the v
 every quantized tensor whole: every layer, every expert, every row, every n-gram shard, the MTP INT4 copy).
 
 What is checked (each finding names the file / tensor and the rule):
-* family from config.json (27B: qwen3_5; Flash-Next: qwen4_exp; Qwen4-35B-A3B: qwen4_moe) and its dimensions;
+* family from config.json (27B: qwen3_5; Flash-Next: qwen4_exp; Qwen4-35B-A3B: qwen4_moe; LFM3-1.7B: lfm3) and its dimensions;
 * the file set the engine opens (27B: model.safetensors [+ model_mtp.safetensors]; Flash family: every *.safetensors
   not starting with "mtp" is one tensor store, mtp.safetensors + mtp-int4.safetensors the MTP store; converter
   assets qengine_*.safetensors are not checkpoint files: left out, a warning when one sits in the root), readable
@@ -29,7 +29,7 @@ import os
 import numpy as np
 
 from . import spec
-from .families import Qwen38_27B, Qwen4_35B, QwenFlashNext
+from .families import Lfm3_17B, Qwen38_27B, Qwen4_35B, QwenFlashNext
 from .sources import Refused
 from .st import ASSET_DIR, ESIZE, NP, FormatError, Source, is_asset, read_header, tensor_files
 
@@ -74,7 +74,9 @@ def family_of(cfg):
         return QwenFlashNext(), t
     if mt.startswith("qwen3_5"):
         return Qwen38_27B(), t
-    return None, f"model_type {mt!r} is not a family QEngine checkpoints are defined for (qwen3_5, qwen4_exp, qwen4_moe)"
+    if mt.startswith("lfm3"):
+        return Lfm3_17B(), t
+    return None, f"model_type {mt!r} is not a family QEngine checkpoints are defined for (qwen3_5, qwen4_exp, qwen4_moe, lfm3)"
 
 
 class Store:
@@ -558,6 +560,52 @@ def check_token_rank(R, path, vocab, need):
             f"token_rank.bin: {ids.size} ids; at least {need} distinct ids < {vocab} expected")
 
 
+def verify_lfm3(R, d, fam, t, samples, full):
+    """LFM3-1.7B: single model.safetensors; layer projections INT4 g128 (I32 packed + BF16 scales + I64 weight_shape),
+    every other tensor BF16"""
+    if not R.check(os.path.exists(os.path.join(d, "model.safetensors")),
+                   "model.safetensors missing (the lfm3 layout reads one file)"):
+        return
+    T = Store(d, ["model.safetensors"], R, "model.safetensors")
+    dims = fam.module_dims(t)
+    mods = fam.modules(t)
+    bits, n = set(), 0
+    step = 1 if full else max(1, len(mods) // max(1, samples))
+    for i, m in enumerate(mods):
+        suf = m.split(".", 3)[3]
+        N, K = dims[suf]
+        pk, sc, ws = m + ".weight_packed", m + ".weight_scale", m + ".weight_shape"
+        if not R.check(pk in T and sc in T, f"{m}: weight_packed / weight_scale missing (the lfm3:int4 layout "
+                                             "stores every layer projection quantized)"):
+            continue
+        b = T.shape(pk)[-1] * 32 // K if len(T.shape(pk)) == 2 else 0
+        bits.add(b)
+        ok = R.check(T.dtype(pk) == "I32" and T.shape(pk) == (N, K * b // 32) and b in (4,),
+                     f"{pk}: {T.dtype(pk)} {list(T.shape(pk))}: I32 [{N}, {K // 8}] expected (INT4)")
+        ok &= R.check(T.dtype(sc) == "BF16" and T.shape(sc) == (N, K // spec.GROUP),
+                      f"{sc}: {T.dtype(sc)} {list(T.shape(sc))}, BF16 [{N}, {K // spec.GROUP}] expected")
+        if ws in T:
+            R.check(T.dtype(ws) == "I64" and [int(x) for x in T.get(ws)] == [N, K], f"{ws}: [{N}, {K}] expected")
+        if ok and i % step == 0:
+            n += 1
+            p, s = (T.get(pk), T.get(sc)) if full else (T.head(pk, 64), T.head(sc, 64))
+            _finite(R, m, spec.int4_g128(p, s, "BF16"))
+    R.check(len(bits) <= 1, f"layer projections in {sorted(bits)} bits: the lfm3:int4 layout reads one width")
+    R.note(f"lfm3: {len(mods)} quantized layer projections, {'/'.join(f'INT{b}' for b in sorted(bits))}, {n} decoded")
+    static = fam.static_tensors(t)
+    for name, shp in static.items():
+        _bf16(R, T, name, shp)
+    _bf16(R, T, "lm_head.weight", (t["vocab_size"], t["hidden_size"]))
+    expected = set(static) | {"lm_head.weight"}
+    for m in mods:
+        expected.update((m + ".weight_packed", m + ".weight_scale", m + ".weight_shape"))
+    unexpected = sorted(set(T.where) - expected)
+    R.check(not unexpected, f"{len(unexpected)} tensor(s) the lfm3 layout does not define, e.g. {unexpected[:3]}")
+    if t.get("tie_word_embeddings"):
+        R.note("lm_head.weight is stored explicitly (the source's tied embedding is copied at conversion)")
+    T.close()
+
+
 def verify(d, samples=4, full=False, log=print):
     """check directory d; returns the Report (errors empty = conforms)"""
     R = Report(log)
@@ -588,6 +636,16 @@ def verify(d, samples=4, full=False, log=print):
             return R
         try:
             verify_27b(R, d, fam, t, samples, full)
+        except (KeyError, ValueError) as ex:
+            R.err(f"config.json / tensors: {type(ex).__name__}: {ex}")
+    elif isinstance(fam, Lfm3_17B):
+        try:
+            fam.check_config(cfg)
+        except Refused as ex:
+            R.err(str(ex))
+            return R
+        try:
+            verify_lfm3(R, d, fam, t, samples, full)
         except (KeyError, ValueError) as ex:
             R.err(f"config.json / tensors: {type(ex).__name__}: {ex}")
     else:
