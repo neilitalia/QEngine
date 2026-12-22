@@ -35,10 +35,10 @@ Words used here:
 
 | file | content |
 |---|---|
-| `model.safetensors` | the whole trunk in one file (single-file layout like the 27B): BF16 `model.embed_tokens.weight` [V, H], `model.embedding_norm.weight` [H], `lm_head.weight` [V, H] (a BF16 copy of `embed_tokens` when the source ties them), the per-layer norms (`model.layers.L.{operator_norm,ffn_norm,post_operator_norm,post_ffn_norm}.weight` [H], attention `q_norm` / `k_norm` [head_dim]), the depthwise conv weights of conv layers (`model.layers.L.conv.conv.weight` [H, 1, conv_L_cache], BF16), and the INT4 layer projections below |
+| `model.safetensors` | the whole trunk in one file (single-file layout like the 27B): BF16 `model.embed_tokens.weight` [V, H], `model.embedding_norm.weight` [H], the per-layer norms (`model.layers.L.{operator_norm,ffn_norm,post_operator_norm,post_ffn_norm}.weight` [H], attention `q_norm` / `k_norm` [head_dim]), the depthwise conv weights of conv layers (`model.layers.L.conv.conv.weight` [H, 1, conv_L_cache], BF16), the INT4 layer projections below, and `lm_head` as an INT4 g128 container (`lm_head.weight_packed` I32 [V, H/8], `lm_head.weight_scale` BF16 [V, H/128], `lm_head.weight_shape` I64) - the head is read every token, so it does not stay 16-bit; when the source ties lm_head to embed_tokens the INT4 container is quantized from the embedding rows and `embed_tokens` stays BF16 for the input lookup |
 | `config.json` | the Hugging Face config (flat, `model_type` `lfm3`), `quantization_config` in compressed-tensors `pack-quantized` form |
 
-The source tensor names are kept as they are (flat config: no `model.language_model.` prefix). Embeddings, lm_head, norms
+The source tensor names are kept as they are (flat config: no `model.language_model.` prefix). Embeddings, norms
 and the depthwise conv weights stay BF16; every Linear of the trunk is INT4 g128 (BF16 scales, `weight_shape` [N, K],
 the 27B layer layout).
 

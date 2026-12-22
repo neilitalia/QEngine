@@ -874,11 +874,16 @@ def plan_lfm3(src):
     else:
         from_embed = True
         lm_src = "model.embed_tokens.weight"
-        notes.append("lm_head: the source has no lm_head.weight (tie_word_embeddings true): lm_head.weight is "
-                     "written as a BF16 copy of model.embed_tokens.weight")
-    expected = set(plain) | {m + ".weight" for m, _, _ in quant}
-    if not from_embed:
-        expected.add("lm_head.weight")
+        notes.append("lm_head: tie_word_embeddings true: lm_head.weight is stored as an INT4 g128 copy of "
+                     "model.embed_tokens.weight (the head is read every token: BF16 would cost 0.5GB/token; "
+                     "the BF16 embed_tokens stays for the input lookup)")
+    # the head is a per-token GEMV over 128000 x 2048 -> INT4 container (not BF16): 131MB vs 524MB traffic
+    for d128 in (t["vocab_size"], t["hidden_size"]):
+        if d128 % 128:
+            raise Refused(f"lm_head: dims ({t['vocab_size']}, {t['hidden_size']}) not % 128, INT4 g128 refused")
+    quant.append(("lm_head", t["vocab_size"], t["hidden_size"]))
+    expected = set(plain) | {m + ".weight" for m, _, _ in quant if m != "lm_head"}
+    expected.add("lm_head.weight")
     extra = sorted(set(S.where) - expected)
     if extra:
         raise Refused(f"{src}: {len(extra)} tensor(s) the LFM3-1.7B layout does not place, e.g. "
@@ -890,8 +895,9 @@ def plan_lfm3(src):
 
 
 def import_lfm3(src, out, source_id=None, force=False):
-    """the LFM3-1.7B BF16 -> lfm3:int4 conversion: RTN symmetric INT4 g128 (per-group clip search), BF16
-    embeddings / lm_head / norms / depthwise conv weights, single model.safetensors; returns the check record"""
+    """the LFM3-1.7B BF16 -> lfm3:int4 conversion: RTN symmetric INT4 g128 (per-group clip search) on layer
+    projections + the lm_head, BF16 embedding / norms / depthwise conv weights, single model.safetensors;
+    returns the check record"""
     t0 = time.time()
     P = plan_lfm3(src)
     fam, S, t = P["fam"], P["S"], P["t"]
@@ -909,8 +915,6 @@ def import_lfm3(src, out, source_id=None, force=False):
             entries.append((m + ".weight_shape", "I64", (2,), (m, "shape")))
         for on, sn in P["plain"].items():
             entries.append((on, "BF16", S.shape(sn), (sn, "plain")))
-        entries.append(("lm_head.weight", "BF16", (t["vocab_size"], t["hidden_size"]),
-                        (P["lm_head"]["src"], "plain")))
         order = {d: i for i, d in enumerate(["BOOL", "U8", "I8", "F8_E5M2", "F8_E4M3", "I16", "U16", "F16",
                                              "BF16", "I32", "U32", "F32", "F64", "I64", "U64"])}
         entries.sort(key=lambda e: (-order[e[1]], e[0]))
@@ -924,7 +928,7 @@ def import_lfm3(src, out, source_id=None, force=False):
                     N, K = shapes[key]
                     w.put(name, (np.array([N, K], dtype=np.int64), "I64"))
                 elif kind == "packed":
-                    sm = key + ".weight"
+                    sm = P["lm_head"]["src"] if key == "lm_head" else key + ".weight"
                     w32 = to_f32(S.get(sm), S.dtype(sm))
                     packed, scale = rtn.int4(w32, "BF16")
                     deq = spec.int4_g128(packed, scale, "BF16")
@@ -956,7 +960,7 @@ def import_lfm3(src, out, source_id=None, force=False):
                "weights": {"num_bits": 4, "type": "int", "symmetric": True, "strategy": "group", "group_size": 128,
                            "dynamic": False, "actorder": None, "observer": None, "observer_kwargs": {},
                            "block_structure": None, "scale_dtype": None, "zp_dtype": None}}
-        ign = ["lm_head", "re:.*embed_tokens$", "re:.*_norm$", "re:.*\\.conv\\.conv$"]
+        ign = ["re:.*embed_tokens$", "re:.*_norm$", "re:.*\\.conv\\.conv$"]
         cfg["quantization_config"] = {"quant_method": "compressed-tensors", "format": "pack-quantized",
                                       "quantization_status": "compressed", "config_groups": {"group_0": grp},
                                       "ignore": ign, "kv_cache_scheme": None}
@@ -976,8 +980,8 @@ def import_lfm3(src, out, source_id=None, force=False):
                "source": {"dir": os.path.basename(os.path.normpath(os.path.abspath(src))), "id": source_id},
                "target": "LFM3-1.7B INT4 single file (weight_packed int32, BF16 scales, group 128)",
                "quantized_modules": len(P["quant"]), "rtn_check": qstat,
-               "lm_head": "source" if not P["lm_head"]["from_embed"] else
-               "copy of model.embed_tokens.weight (tied source)",
+               "lm_head": "INT4 g128 copy of model.embed_tokens.weight (tied source)"
+               if P["lm_head"]["from_embed"] else "INT4 g128 (source lm_head)",
                "tokenizer_files": copied, "config_notes": P["notes"],
                "seconds": round(time.time() - t0, 1)}
         log(f"done: {out} ({rec['seconds']} s)")

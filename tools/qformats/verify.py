@@ -595,14 +595,27 @@ def verify_lfm3(R, d, fam, t, samples, full):
     static = fam.static_tensors(t)
     for name, shp in static.items():
         _bf16(R, T, name, shp)
-    _bf16(R, T, "lm_head.weight", (t["vocab_size"], t["hidden_size"]))
-    expected = set(static) | {"lm_head.weight"}
+    # lm_head is an INT4 g128 container (fast per-token head), same shape as one projection (V, H)
+    lv, lh = t["vocab_size"], t["hidden_size"]
+    lpk, lsc, lws = "lm_head.weight_packed", "lm_head.weight_scale", "lm_head.weight_shape"
+    if R.check(lpk in T and lsc in T, "lm_head: weight_packed / weight_scale missing "
+               "(the lfm3:int4 layout stores the head INT4 g128)"):
+        ok = R.check(T.dtype(lpk) == "I32" and T.shape(lpk) == (lv, lh // 8),
+                     f"{lpk}: {T.dtype(lpk)} {list(T.shape(lpk))}: I32 [{lv}, {lh // 8}] expected (INT4)")
+        ok &= R.check(T.dtype(lsc) == "BF16" and T.shape(lsc) == (lv, lh // spec.GROUP),
+                      f"{lsc}: {T.dtype(lsc)} {list(T.shape(lsc))}, BF16 [{lv}, {lh // spec.GROUP}] expected")
+        if lws in T:
+            R.check(T.dtype(lws) == "I64" and [int(x) for x in T.get(lws)] == [lv, lh], f"{lws}: [{lv}, {lh}] expected")
+        if ok and full:
+            _finite(R, "lm_head", spec.int4_g128(T.get(lpk), T.get(lsc), "BF16"))
+    expected = set(static) | {lpk, lsc, lws}
     for m in mods:
         expected.update((m + ".weight_packed", m + ".weight_scale", m + ".weight_shape"))
     unexpected = sorted(set(T.where) - expected)
     R.check(not unexpected, f"{len(unexpected)} tensor(s) the lfm3 layout does not define, e.g. {unexpected[:3]}")
     if t.get("tie_word_embeddings"):
-        R.note("lm_head.weight is stored explicitly (the source's tied embedding is copied at conversion)")
+        R.note("lm_head is stored as an INT4 g128 copy of the tied embedding (head read every token); "
+               "embed_tokens stays BF16 for the lookup")
     T.close()
 
 
