@@ -2621,6 +2621,28 @@ int main(int argc, char** argv) {
         double t_draft = 0, t_ver = 0, t_enc = 0, t_save = 0, t_pref = 0, t_head2 = 0, t_rest = 0;
         int K = 4; if (getenv("LDK")) { K = atoi(getenv("LDK")); if (K < 1) K = 1; if (K > 7) K = 7; }
         int VT = K + 1;
+        if (getenv("LD_PPROF")) {
+            for (int i = 0; i < 32768; i++) cudaEventCreate(&g_pev[i]);
+            g_pn = 0; g_pprof = 1;
+            { int p0v = ctx_len; CK(cudaMemcpy(g_p0d, &p0v, 4, cudaMemcpyHostToDevice)); }
+            auto tb = std::chrono::steady_clock::now();
+            pref_chunk(M, S, invf_full, invf_slide, seqs, g_p0d, VT, 0);
+            CK(cudaStreamSynchronize(0));
+            double pre_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb).count();
+            g_pprof = 0;
+            struct PS { const char* n; double sum; int cnt; } ps[16]; int ns = 0;
+            for (int i = 0; i < g_pn; i++) {
+                float el = 0; cudaEventElapsedTime(&el, g_pev[2 * i], g_pev[2 * i + 1]);
+                int j = 0; while (j < ns && strcmp(ps[j].n, g_plbl[i]) != 0) j++;
+                if (j == ns) { ps[ns].n = g_plbl[i]; ps[ns].sum = 0; ps[ns].cnt = 0; ns++; }
+                ps[j].sum += el; ps[j].cnt++;
+            }
+            for (int i = 0; i < ns; i++) for (int j = i + 1; j < ns; j++) if (ps[j].sum > ps[i].sum) { auto t2 = ps[i]; ps[i] = ps[j]; ps[j] = t2; }
+            printf("LDPPROF VT=%d total %.3f ms, %d stages\n", VT, pre_ms, g_pn);
+            for (int i = 0; i < ns; i++)
+                printf("  %-14s n=%4d sum %8.3f ms  avg %7.2f us\n", ps[i].n, ps[i].cnt, ps[i].sum, ps[i].sum * 1000.0 / ps[i].cnt);
+            return 0;
+        }
         int hist[9] = {0};
         int use_g = getenv("LD_NOGRAPH") == nullptr;
         cudaStream_t cs; CK(cudaStreamCreate(&cs));

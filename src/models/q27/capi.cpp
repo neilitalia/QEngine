@@ -37,6 +37,12 @@ void qe_gemv_q8(const void* q, const void* s, int n, int k, const bf16* x, float
         gemv_w4(w, x, k, y, glu ? n / 2 : n, m, 0);
     }
 }
+// [lfm3-wip] stream-taking Q8 GEMV wrapper (graph capture): same as qe_gemv_q8 with h16 = 0
+void qe_gemv_q8_s(const void* q, const void* s, int n, int k, const bf16* x, float* y, int m, int glu, void* st) {
+    W4 w{(const uint4*)q, (const bf16*)s, n, k, glu != 0, 8};
+    gemv_workspace_init();
+    gemv_w4(w, x, k, y, glu ? n / 2 : n, m, (cudaStream_t)st);
+}
 // prefill GEMM of a Q8 matrix: G > 0 W8A8 with activation group G and candidate ci (0..3); G = 0 gemm_w4's own
 // choice (W8A8 by QE_PREFILL_INT8 / QE_PREFILL_INT8_G, the fp16-accumulate path with QE_PREFILL_INT8=0)
 void qe_gemm_q8(const void* q, const void* s, int n, int k, const bf16* x, float* y, int t, int glu, int G, int ci) {

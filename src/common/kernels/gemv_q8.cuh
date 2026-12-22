@@ -127,6 +127,44 @@ __global__ void gemv_q8_kernel(const uint4* __restrict__ q, const bf16* __restri
     float acc[NT][4];
 #pragma unroll
     for (int j = 0; j < NT; j++) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.f;
+    if (NT == 1) {
+        // [lfm3-wip] one-group-ahead prefetch (the m <= 8 decode path): group loads overlap the mma of the current group
+        uint4 wa[4], wb[4];
+        bf16 sa_g = __float2bfloat16(0.f), sa_8 = sa_g, sb_g = sa_g, sb_8 = sa_g;
+        bool have = gb < ge;
+        if (have) {
+#pragma unroll
+            for (int i = 0; i < 4; i++) wa[i] = ldg_stream(qp + (size_t)(gb * 4 + i) * 32);
+            sa_g = sp[gb * 16 + g]; sa_8 = sp[gb * 16 + g + 8];
+        }
+        for (int gi = gb; gi < ge; gi++) {
+            const bool hn = gi + 1 < ge;
+            if (hn) {
+#pragma unroll
+                for (int i = 0; i < 4; i++) wb[i] = ldg_stream(qp + (size_t)((gi + 1) * 4 + i) * 32);
+                sb_g = sp[(gi + 1) * 16 + g]; sb_8 = sp[(gi + 1) * 16 + g + 8];
+            }
+            const float sg = __bfloat162float(sa_g), sg8 = __bfloat162float(sa_8);
+            float c0 = 0.f, c1 = 0.f, c2 = 0.f, c3 = 0.f;
+#pragma unroll
+            for (int i = 0; i < 4; i++)
+#pragma unroll
+                for (int st = 0; st < 2; st++) {
+                    const int k0 = gi * 128 + (2 * i + st) * 16;
+                    const uint32_t w0 = (st ? wa[i].z : wa[i].x) ^ 0x80808080u, w1_ = (st ? wa[i].w : wa[i].y) ^ 0x80808080u;
+                    const uint32_t a[4] = {q8_i2(w0, kQ8SelLo), q8_i2(w1_, kQ8SelLo), q8_i2(w0, kQ8SelHi), q8_i2(w1_, kQ8SelHi)};
+                    float cc[4] = {0.f, 0.f, 0.f, 0.f};
+                    mma_f16(cc, a, load_x2_f16(xr[0] + k0, act[0]), load_x2_f16(xr[0] + k0 + 8, act[0]));
+                    c0 += cc[0]; c1 += cc[1]; c2 += cc[2]; c3 += cc[3];
+                }
+            acc[0][0] += c0 * sg; acc[0][1] += c1 * sg; acc[0][2] += c2 * sg8; acc[0][3] += c3 * sg8;
+            if (hn) {
+#pragma unroll
+                for (int i = 0; i < 4; i++) wa[i] = wb[i];
+                sa_g = sb_g; sa_8 = sb_8;
+            }
+        }
+    } else {
     for (int gi = gb; gi < ge; gi++) {
         uint4 w[4];
 #pragma unroll
@@ -151,6 +189,7 @@ __global__ void gemv_q8_kernel(const uint4* __restrict__ q, const bf16* __restri
             acc[nt][0] += c[nt][0] * sg; acc[nt][1] += c[nt][1] * sg;
             acc[nt][2] += c[nt][2] * sg8; acc[nt][3] += c[nt][3] * sg8;
         }
+    }
     }
     reduce_store_nt<NT>(acc, nwarps, y, ldy, m, r * 16, glu);
 }
