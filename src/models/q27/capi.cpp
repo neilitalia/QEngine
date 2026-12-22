@@ -55,6 +55,12 @@ void qe_gemv_w4g(const void* q, const void* s, int n, int k, const bf16* x, floa
     gemv_workspace_init();
     gemv_w4(w, x, k, y, glu ? n / 2 : n, m, 0);
 }
+// [lfm3-wip] stream-taking GLU variant (graph capture): same as qe_gemv_w4g on an explicit stream
+void qe_gemv_w4g_s(const void* q, const void* s, int n, int k, const bf16* x, float* y, int m, int glu, void* st) {
+    W4 w{(const uint4*)q, (const bf16*)s, n, k, glu != 0};
+    gemv_workspace_init();
+    gemv_w4(w, x, k, y, glu ? n / 2 : n, m, (cudaStream_t)st);
+}
 // fp16-accumulate GEMV test hook: packs x into XH itself; glu: y is the bf16 act buffer, yh (optional)
 // the XH act buffer of the same width
 void qe_gemv_w4h(const void* q, const void* s, int n, int k, const bf16* x, float* y, int m, int glu,
