@@ -31,25 +31,35 @@ rep('''__global__ void k_feat_capb(const bf16* ph, int T, const int* p0d, int k,
         feat[((size_t)(p0 + t) * nt + k) * HID + j] = ph[(size_t)t * HID + j];
 }''')
 # 3) pref_chunk tap loop generic + nt arg
-rep('''        if (g_tap_on) {
+rep('''        if (g_tap_on && i == 0) {  // i>0 taps are folded into the previous layer's post_ffn kernel
             int tk = -1; for (int z = 0; z < 5; z++) if (g_dfl_taps[z] == i) tk = z;
             if (tk >= 0) k_feat_capb<<<T, 256, 0, st>>>(S.ph, T, p0d, tk, g_feat);
-        }''', '''        if (g_tap_on) {
+        }''', '''        if (g_tap_on && i == 0) {  // i>0 taps folded into previous layer's post_ffn
             int tk = -1; for (int z = 0; z < g_tap_n; z++) if (g_dfl_taps[z] == i) tk = z;
             if (tk >= 0) k_feat_capb<<<T, 256, 0, st>>>(S.ph, T, p0d, tk, g_tap_n, g_feat);
         }''')
 # 4) post-loop tap capture (residual after layer 23)
 rep('''        PPB("post");
-        k_post_batch<<<T, 512, 0, st>>>(S.ph, S.pfb, l.post_ffn, nextw, EPS, S.px, px8 ? S.xpkx : nullptr);
+        int tapn = -1;
+        if (g_tap_on && i + 1 < NLAYERS) {
+            for (int z = 0; z < 5; z++) if (g_dfl_taps[z] == i + 1) tapn = z;
+        }
+        k_post_batch<<<T, 512, 0, st>>>(S.ph, S.pfb, l.post_ffn, nextw, EPS, S.px, px8 ? S.xpkx : nullptr,
+                                        tapn >= 0 ? g_feat : nullptr, p0d, tapn, 5);
         PPE();
         if (g_cap_mode == 2) cap_take(st, S.px + (size_t)(T - 1) * HID);
     }
 }''', '''        PPB("post");
-        k_post_batch<<<T, 512, 0, st>>>(S.ph, S.pfb, l.post_ffn, nextw, EPS, S.px, px8 ? S.xpkx : nullptr);
+        int tapn = -1;
+        if (g_tap_on) {
+            if (i + 1 < NLAYERS) { for (int z = 0; z < g_tap_n; z++) if (g_dfl_taps[z] == i + 1) tapn = z; }
+            else if (g_ld_post23) tapn = 2;
+        }
+        k_post_batch<<<T, 512, 0, st>>>(S.ph, S.pfb, l.post_ffn, nextw, EPS, S.px, px8 ? S.xpkx : nullptr,
+                                        tapn >= 0 ? g_feat : nullptr, p0d, tapn, g_tap_n);
         PPE();
         if (g_cap_mode == 2) cap_take(st, S.px + (size_t)(T - 1) * HID);
     }
-    if (g_tap_on && g_ld_post23) k_feat_capb<<<T, 256, 0, st>>>(S.ph, T, p0d, 2, g_tap_n, g_feat);
 }''')
 
 # 5) insert LD code before main
@@ -188,6 +198,10 @@ branch = r'''    if (getenv("LDSPEC")) {
             CK(cudaMemcpy(g_ld_savelay, hsl.data(), sizeof(LdSaveLay) * NLAYERS, cudaMemcpyHostToDevice));
         }
         int P = (int)ids.size();
+        if (P + genlen_s + 8 > 8192) {
+            fprintf(stderr, "LDSPEC error: P=%d gen=%d exceeds KV maxseq 8192 (P+gen+8 <= 8192 required)\n", P, genlen_s);
+            return 1;
+        }
         int maxctx = P + genlen + 32; if (maxctx < 64) maxctx = 64;
         CK(cudaMalloc(&g_feat, (size_t)maxctx * 3 * HID * 2));
         int* seqs = nullptr; CK(cudaMalloc(&seqs, (size_t)(maxctx + 32) * 4));
@@ -200,7 +214,7 @@ branch = r'''    if (getenv("LDSPEC")) {
         CK(cudaDeviceSynchronize());
         int CH = g_pref_ch; int lastp0 = ((P - 1) / CH) * CH; int lastT = P - lastp0;
         gemv_call(M.head, S.px + (size_t)(lastT - 1) * HID, vlog, VOCAB, HID, 0);
-        k_argmax_rows<<<1, 1024>>>(vlog, VOCAB, 1, varg);
+        k_argmax_rows<<<1 * 8, 128>>>(vlog, VOCAB, 1, varg);
         CK(cudaDeviceSynchronize());
         int tok0 = 0; CK(cudaMemcpy(&tok0, varg, 4, cudaMemcpyDeviceToHost));
         ld_encode(C, 0, P, 0);
@@ -221,10 +235,37 @@ branch = r'''    if (getenv("LDSPEC")) {
         if (KMIN < 1) KMIN = 1;
         if (KMAX > 7) KMAX = 7;
         if (KMIN > KMAX) KMIN = KMAX;
+        if (adapt) {
+            if (getenv("LDK0")) K = atoi(getenv("LDK0"));
+            else K = 6;  // default adaptive probe starts at KMAX=6
+        }
         if (!adapt) { KMIN = K; KMAX = K; }
-        else if (K < KMIN || K > KMAX) K = KMIN;
+        else if (K < KMIN || K > KMAX) { K = (K < KMIN) ? KMIN : KMAX; }
         int VT = K + 1;
         int hi_streak = 0, lo_streak = 0;
+        int apol = getenv("LDAPOL") ? atoi(getenv("LDAPOL")) : 2;  // default: windowed low-accept drop policy
+        int hi_th = getenv("LD_HI") ? atoi(getenv("LD_HI")) : 2;
+        int lo_th = getenv("LD_LO") ? atoi(getenv("LD_LO")) : 3;
+        int hi_near = getenv("LD_HI_NEAR") ? atoi(getenv("LD_HI_NEAR")) : 0;
+        int lo_near = getenv("LD_LO_NEAR") ? atoi(getenv("LD_LO_NEAR")) : 0;
+        double ev_alpha = getenv("LD_ALPHA") ? atof(getenv("LD_ALPHA")) : 0.2;
+        double ev_c0 = getenv("LD_C0") ? atof(getenv("LD_C0")) : 2.25;
+        double ev_c1 = getenv("LD_C1") ? atof(getenv("LD_C1")) : 0.01;
+        double ev_hyst = getenv("LD_HYST") ? atof(getenv("LD_HYST")) : 0.0;
+        int ev_dwell = getenv("LD_DWELL") ? atoi(getenv("LD_DWELL")) : 0;
+        int last_kchg = -100000;
+        double q_surv[8];
+        for (int j = 0; j < 8; j++) q_surv[j] = pow(0.5, (double)j);
+        int win_n = getenv("LD_WIN") ? atoi(getenv("LD_WIN")) : 12;
+        if (win_n < 1) win_n = 1; if (win_n > 64) win_n = 64;
+        double lo_mean = getenv("LD_LO_MEAN") ? atof(getenv("LD_LO_MEAN")) : 1.0;
+        int drop_max = getenv("LD_DROP_MAX") ? atoi(getenv("LD_DROP_MAX")) : 2;
+        int hi_win = getenv("LD_HI_WIN") ? atoi(getenv("LD_HI_WIN")) : 8;
+        if (hi_win < 1) hi_win = 1; if (hi_win > 64) hi_win = 64;
+        int hi_cnt_th = getenv("LD_HI_CNT") ? atoi(getenv("LD_HI_CNT")) : 2;
+        int hi_ge = getenv("LD_HI_GE") ? atoi(getenv("LD_HI_GE")) : 1;
+        int win_buf[64]; for (int j = 0; j < 64; j++) win_buf[j] = 0;
+        int win_pos = 0, win_cnt = 0;
         if (getenv("LD_PPROF")) {
             for (int i = 0; i < 32768; i++) cudaEventCreate(&g_pev[i]);
             g_pn = 0; g_pprof = 1;
@@ -527,7 +568,9 @@ branch = r'''    if (getenv("LDSPEC")) {
         int use_g = getenv("LD_NOGRAPH") == nullptr;
         cudaStream_t cs; CK(cudaStreamCreate(&cs));
         cudaStream_t vs; CK(cudaStreamCreateWithFlags(&vs, cudaStreamNonBlocking));
+        cudaStream_t ss; CK(cudaStreamCreateWithFlags(&ss, cudaStreamNonBlocking));  // [smalls3] side stream for state save/restore
         cudaEvent_t ev_fork[8] = {nullptr}, ev_join[8] = {nullptr};
+        cudaEvent_t ev_save = nullptr; CK(cudaEventCreateWithFlags(&ev_save, cudaEventDisableTiming));
         for (int kk = 0; kk < 8; kk++) {
             CK(cudaEventCreateWithFlags(&ev_fork[kk], cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&ev_join[kk], cudaEventDisableTiming));
@@ -542,6 +585,7 @@ branch = r'''    if (getenv("LDSPEC")) {
             for (int kk = KMIN; kk <= KMAX; kk++) {
                 int t2 = kk + 1;
                 CK(cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal));
+                k_ld_fill_vt<<<1, 1, 0, cs>>>(seqs, g_p0d, C.anc_dev, C.dev_tok, t2);
                 pref_chunk(M, S, invf_full, invf_slide, seqs, g_p0d, t2, cs);
                 if (C.quant && !getenv("LD_NOENCDEV") && !getenv("LD_NOENCOV")) {
                     CK(cudaEventRecord(ev_fork[kk], cs));
@@ -550,7 +594,7 @@ branch = r'''    if (getenv("LDSPEC")) {
                     CK(cudaEventRecord(ev_join[kk], vs));
                 }
                 mm16(M.head, S.px, vlog, VOCAB, HID, t2, cs);
-                k_argmax_rows<<<t2, 1024, 0, cs>>>(vlog, VOCAB, t2, varg);
+                k_argmax_rows<<<t2 * 8, 128, 0, cs>>>(vlog, VOCAB, t2, varg);
                 if (C.quant && !getenv("LD_NOENCDEV")) {
                     if (!getenv("LD_NOENCOV")) CK(cudaStreamWaitEvent(cs, ev_join[kk], 0));
                     else ld_encode_dev(C, t2, cs);
@@ -561,6 +605,7 @@ branch = r'''    if (getenv("LDSPEC")) {
             CK(cudaStreamSynchronize(cs));
         }
         t0 = std::chrono::steady_clock::now();
+        int pend_keep = 0, pend_p0 = 0;  // [smalls3] deferred conv-state restore (runs on side stream under next draft)
         while ((int)out.size() < genlen_s) {
             VT = K + 1;
             auto tp0 = std::chrono::steady_clock::now();
@@ -571,14 +616,18 @@ branch = r'''    if (getenv("LDSPEC")) {
             auto th1 = std::chrono::steady_clock::now();
             if (!g_ge_d) ld_draft(C, M.embed, cs);
             else CK(cudaGraphLaunch(g_ge_d, cs));
+            // [smalls3] deferred conv-state restore + save on side stream overlap the draft graph
+            if (pend_keep > 0) {
+                k_ld_restore_all<<<dim3(8, NLAYERS), 256, 0, ss>>>(g_ld_savelay, pend_p0, pend_keep);
+                pend_keep = 0;
+            }
+            k_ld_save_all<<<dim3(8, NLAYERS), 256, 0, ss>>>(g_ld_savelay, ctx_len);
+            CK(cudaEventRecord(ev_save, ss));
             auto th2 = std::chrono::steady_clock::now();
-            CK(cudaMemcpyAsync(h_dv, C.dev_tok, 32, cudaMemcpyDeviceToHost, cs));
-            auto th3 = std::chrono::steady_clock::now();
-            CK(cudaStreamSynchronize(cs));
-            auto th4 = std::chrono::steady_clock::now();
-            h_h2d += hq(tp0, th1); h_gl += hq(th1, th2); h_d2h += hq(th2, th3); h_sync += hq(th3, th4);
-            std::memcpy(dv, h_dv, 32);
             if (rounds == 0 && getenv("LDDUMP") && g_ldcap) {
+                CK(cudaMemcpyAsync(h_dv, C.dev_tok, 32, cudaMemcpyDeviceToHost, cs));
+                CK(cudaStreamSynchronize(cs));
+                std::memcpy(dv, h_dv, 32);
                 FILE* f = fopen(getenv("LDDUMP"), "wb");
                 int hdr[4] = {ctx_len, anchor, P, 0}; fwrite(hdr, 4, 4, f);
                 std::vector<uint16_t> tb((size_t)ctx_len * 3 * HID);
@@ -600,26 +649,28 @@ branch = r'''    if (getenv("LDSPEC")) {
                 printf("LDDUMPED %s a=%d anchor=%d\n", getenv("LDDUMP"), ctx_len, anchor);
             }
             auto tp1 = std::chrono::steady_clock::now();
-            int vt[8]; vt[0] = anchor; for (int i = 1; i < VT; i++) vt[i] = dv[i];
             auto tp2 = tp1;
-            k_ld_save_all<<<dim3(32, NLAYERS), 256>>>(g_ld_savelay, ctx_len);
             auto tp3 = std::chrono::steady_clock::now();
-            CK(cudaMemcpyAsync(seqs + ctx_len, vt, VT * 4, cudaMemcpyHostToDevice, cs));
-            CK(cudaMemcpyAsync(g_p0d, h_aa + 2, 4, cudaMemcpyHostToDevice, cs));
+            CK(cudaStreamWaitEvent(cs, ev_save, 0));  // [smalls3] draft -> save/restore -> verify, single host sync
             auto tp3b = tp3;
             if (!g_ge_v[K]) {
+                k_ld_fill_vt<<<1, 1, 0, cs>>>(seqs, g_p0d, C.anc_dev, C.dev_tok, VT);
                 pref_chunk(M, S, invf_full, invf_slide, seqs, g_p0d, VT, cs);
                 if (getenv("LD_BF16HEAD")) g16(S.px, M.embed, vlog, VOCAB, HID, 0);
                 else mm16(M.head, S.px, vlog, VOCAB, HID, VT, cs);
-                k_argmax_rows<<<VT, 1024, 0, cs>>>(vlog, VOCAB, VT, varg);
+                k_argmax_rows<<<VT * 8, 128, 0, cs>>>(vlog, VOCAB, VT, varg);
                 if (C.quant && !getenv("LD_NOENCDEV")) ld_encode_dev(C, VT, cs);
             } else {
                 CK(cudaGraphLaunch(g_ge_v[K], cs));
             }
             int av[8];
             CK(cudaMemcpyAsync(h_av, varg, VT * 4, cudaMemcpyDeviceToHost, cs));
+            CK(cudaMemcpyAsync(h_dv, C.dev_tok, 32, cudaMemcpyDeviceToHost, cs));
             CK(cudaStreamSynchronize(cs));
+            auto th4 = std::chrono::steady_clock::now();
+            h_h2d += hq(tp0, th1); h_gl += hq(th1, th2); h_d2h += 0.0; h_sync += hq(th2, th4);
             std::memcpy(av, h_av, VT * 4);
+            std::memcpy(dv, h_dv, 32);
             auto tp4 = std::chrono::steady_clock::now();
             int n_acc = 0;
             while (n_acc < K && av[n_acc] == dv[n_acc + 1]) n_acc++;
@@ -636,7 +687,7 @@ branch = r'''    if (getenv("LDSPEC")) {
                 int corr = av[n_acc];
                 if ((int)out.size() < genlen_s) out.push_back(corr);
                 newlen = ctx_len + 1 + n_acc;
-                k_ld_restore_all<<<dim3(32, NLAYERS), 256>>>(g_ld_savelay, ctx_len, n_acc + 1);
+                pend_keep = n_acc + 1; pend_p0 = ctx_len;  // [smalls3] restore deferred to next round (under its draft graph)
                 next_anchor = corr;
             } else {
                 int bonus = av[K];
@@ -654,10 +705,46 @@ branch = r'''    if (getenv("LDSPEC")) {
             ctx_len = newlen; anchor = next_anchor;
             if (adapt) {
                 int Kold = K;
-                if (n_acc == Kold) hi_streak++; else hi_streak = 0;
-                if (n_acc + 2 <= Kold) lo_streak++; else lo_streak = 0;
-                if (hi_streak >= 2 && K < KMAX) { K++; hi_streak = 0; lo_streak = 0; }
-                else if (lo_streak >= 3 && K > KMIN) { K--; hi_streak = 0; lo_streak = 0; }
+                if (apol == 1) {
+                    for (int j = 1; j <= Kold; j++) {
+                        double obs = (n_acc >= j) ? 1.0 : 0.0;
+                        q_surv[j] = (1.0 - ev_alpha) * q_surv[j] + ev_alpha * obs;
+                    }
+                    for (int j = 2; j <= 7; j++) if (q_surv[j] > q_surv[j - 1]) q_surv[j] = q_surv[j - 1];
+                    double best_ev = -1.0; int best_k = KMIN;
+                    for (int kk = KMIN; kk <= KMAX; kk++) {
+                        double sum = 1.0; for (int j = 1; j <= kk; j++) sum += q_surv[j];
+                        double ev = sum / (ev_c0 + ev_c1 * kk);
+                        if (kk == Kold) ev *= (1.0 + ev_hyst);
+                        if (ev > best_ev) { best_ev = ev; best_k = kk; }
+                    }
+                    if (ev_dwell > 0 && rounds - last_kchg < ev_dwell) best_k = Kold;
+                    K = best_k;
+                    if (K != Kold) last_kchg = rounds;
+                } else if (apol == 2) {
+                    win_buf[win_pos] = n_acc; win_pos = (win_pos + 1) % 64; if (win_cnt < 64) win_cnt++;
+                    int hc = 0, hw = win_cnt < hi_win ? win_cnt : hi_win;
+                    for (int t = 0; t < hw; t++) {
+                        int v = win_buf[(win_pos - 1 - t + 64) % 64];
+                        if (v >= Kold - hi_ge) hc++;
+                    }
+                    int sum = 0, mx = 0;
+                    for (int t = 0; t < win_n; t++) {
+                        int v = win_buf[(win_pos - 1 - t + 64) % 64];
+                        sum += v; if (v > mx) mx = v;
+                    }
+                    if (hc >= hi_cnt_th && K < KMAX) { K++; win_pos = 0; win_cnt = 0; }
+                    else if (win_cnt >= win_n && (double)sum / win_n <= lo_mean && mx <= drop_max && K > KMIN) {
+                        K--; win_pos = 0; win_cnt = 0;
+                    }
+                } else {
+                    bool is_hi = hi_near ? (n_acc >= Kold - 1) : (n_acc == Kold);
+                    bool is_lo = lo_near ? (n_acc <= Kold - 1) : (n_acc <= Kold - 2);
+                    if (is_hi) hi_streak++; else hi_streak = 0;
+                    if (is_lo) lo_streak++; else lo_streak = 0;
+                    if (hi_streak >= hi_th && K < KMAX) { K++; hi_streak = 0; lo_streak = 0; }
+                    else if (lo_streak >= lo_th && K > KMIN) { K--; hi_streak = 0; lo_streak = 0; }
+                }
                 if (getenv("LDADAPTLOG")) fprintf(stderr, "ADAPT round=%d n_acc=%d K=%d->%d\n", rounds, n_acc, Kold, K);
             }
         }

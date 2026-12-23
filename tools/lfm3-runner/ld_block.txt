@@ -1109,52 +1109,42 @@ __global__ void k_ld_kvprep3(const float* fkv, const bf16* kn0, const bf16* kn1,
 struct LdSaveLay { bf16* state; bf16* kc; bf16* vc; bf16* bk; bf16* bv; const bf16* gflog; int kind; int S; };
 static LdSaveLay* g_ld_savelay = nullptr;
 
+// [smalls3] device-side verify-row prep: seqs[p0..p0+T-1] = {anchor, dev_tok[1..T-1]}; *p0d = p0
+__global__ void k_ld_fill_vt(int* seqs, int* p0d, const int* anc_dev, const int* dev_tok, int T) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        int a = anc_dev[1];
+        seqs[a] = anc_dev[0];
+        for (int i = 1; i < T; i++) seqs[a + i] = dev_tok[i];
+        *p0d = a;
+    }
+}
+
+// [smalls3] conv-state only: attn K/V cache entries beyond the accepted rows are never read
+// (the next verify batch rewrites every slot up to its p_last before attention reads them, and the
+// ring/linear history is untouched), so only the recurrent conv state needs save/rollback.
 __global__ void k_ld_save_all(const LdSaveLay* sl, int p0) {
     int l = blockIdx.y, bx = blockIdx.x, tid = threadIdx.x;
     const LdSaveLay& s = sl[l];
-    if (s.kind == 0) {
-        if (bx == 0) {
-            for (int i = tid; i < HID * 6; i += blockDim.x) s.bk[i] = s.state[i];
-        }
-        return;
-    }
-    int i = bx * 256 + tid;
-    int t = i >> 9, j = i & 511;
-    if (t >= 16) return;
-    int pos = p0 + t;
-    int slot = (s.kind == 2) ? (pos & (s.S - 1)) : pos;
-    int kvh = j >> 7, dd = j & 127;
-    s.bk[(size_t)t * 512 + j] = s.kc[(size_t)(kvh * HD + dd) * s.S + slot];
-    s.bv[(size_t)t * 512 + j] = s.vc[(size_t)slot * 512 + j];
+    if (s.kind != 0) return;
+    int idx = bx * blockDim.x + tid;
+    if (idx < (HID * 6) / 8) ((uint4*)s.bk)[idx] = ((const uint4*)s.state)[idx];
 }
 __global__ void k_ld_restore_all(const LdSaveLay* sl, int p0, int keep) {
     int l = blockIdx.y, bx = blockIdx.x, tid = threadIdx.x;
     const LdSaveLay& s = sl[l];
-    if (s.kind == 0) {
-        if (bx == 0) {
-            for (int d = tid; d < HID; d += blockDim.x) {
-                float hist[6];
-                #pragma unroll
-                for (int k = 0; k < 6; k++) hist[k] = b2f(s.bk[d * 6 + k]);
-                for (int t = 0; t < keep; t++) {
-                    #pragma unroll
-                    for (int k = 0; k < 5; k++) hist[k] = hist[k + 1];
-                    hist[5] = b2f(s.gflog[(size_t)t * HID + d]);
-                }
-                #pragma unroll
-                for (int k = 0; k < 6; k++) s.state[d * 6 + k] = f2b(hist[k]);
-            }
-        }
-        return;
+    if (s.kind != 0) return;
+    int d = bx * blockDim.x + tid;
+    if (d >= HID) return;
+    float hist[6];
+    #pragma unroll
+    for (int k = 0; k < 6; k++) hist[k] = b2f(s.bk[d * 6 + k]);
+    for (int t = 0; t < keep; t++) {
+        #pragma unroll
+        for (int k = 0; k < 5; k++) hist[k] = hist[k + 1];
+        hist[5] = b2f(s.gflog[(size_t)t * HID + d]);
     }
-    int i = bx * 256 + tid;
-    int t = i >> 9, j = i & 511;
-    if (t >= 16 || t < keep) return;
-    int pos = p0 + t;
-    int slot = (s.kind == 2) ? (pos & (s.S - 1)) : pos;
-    int kvh = j >> 7, dd = j & 127;
-    s.kc[(size_t)(kvh * HD + dd) * s.S + slot] = s.bk[(size_t)t * 512 + j];
-    s.vc[(size_t)slot * 512 + j] = s.bv[(size_t)t * 512 + j];
+    #pragma unroll
+    for (int k = 0; k < 6; k++) s.state[d * 6 + k] = f2b(hist[k]);
 }
 
 // LDDPROF: env-gated stage profiler for ld_draft (cudaEvents on an ungraphed round; inert during graph capture)
