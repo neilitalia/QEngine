@@ -1,0 +1,190 @@
+{
+  "port": 8131,
+  "bridge_pid": 372635,
+  "runner_pid": 372638,
+  "tests": {
+    "health": {
+      "status": 200,
+      "body": {
+        "status": "ok",
+        "runner_alive": true
+      }
+    },
+    "plain": {
+      "status": 200,
+      "body": {
+        "id": "chatcmpl-1798025437361",
+        "object": "chat.completion",
+        "created": 1798025437,
+        "model": "lfm3-1.7b-sub-m14",
+        "choices": [
+          {
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": "pong"
+            },
+            "finish_reason": "stop"
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 19,
+          "completion_tokens": 2,
+          "total_tokens": 21
+        }
+      }
+    },
+    "tool_nonstream": {
+      "status": 200,
+      "body": {
+        "id": "chatcmpl-1798025437489",
+        "object": "chat.completion",
+        "created": 1798025437,
+        "model": "lfm3-1.7b-sub-m14",
+        "choices": [
+          {
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": null,
+              "tool_calls": [
+                {
+                  "id": "call_acc87cb11abc43319d7167bc",
+                  "type": "function",
+                  "function": {
+                    "name": "get_weather",
+                    "arguments": "{\"city\":\"Paris\",\"days\":2}"
+                  }
+                }
+              ]
+            },
+            "finish_reason": "tool_calls"
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 201,
+          "completion_tokens": 24,
+          "total_tokens": 225
+        }
+      }
+    },
+    "tool_stream": {
+      "status": 200,
+      "summary": {
+        "n_chunks": 3,
+        "done": true,
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "call_4a51fec772cb4c22bfbd4856",
+            "type": "function",
+            "name": "get_weather",
+            "arguments": "{\"city\":\"Paris\",\"days\":2}"
+          }
+        ],
+        "finish_reason": "tool_calls",
+        "usage": {
+          "prompt_tokens": 201,
+          "completion_tokens": 24,
+          "total_tokens": 225
+        }
+      }
+    },
+    "multiturn": {
+      "status": 200,
+      "body": {
+        "id": "chatcmpl-1798025437541",
+        "object": "chat.completion",
+        "created": 1798025437,
+        "model": "lfm3-1.7b-sub-m14",
+        "choices": [
+          {
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": "The weather forecast for Paris for the next 2 days is:\n\n- **Day 1:** Sunny, temperature 21\u00b0C\n- **Day 2:** (same data returned for 2 days) Sunny, temperature 21\u00b0C\n\n*Note: The tool returned a single set of data for 2 days, indicating sunny conditions with a temperature of 21\u00b0C.*"
+            },
+            "finish_reason": "stop"
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 266,
+          "completion_tokens": 77,
+          "total_tokens": 343
+        }
+      }
+    },
+    "named_tool_choice": {
+      "status": 200,
+      "body": {
+        "id": "chatcmpl-1798025437652",
+        "object": "chat.completion",
+        "created": 1798025437,
+        "model": "lfm3-1.7b-sub-m14",
+        "choices": [
+          {
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": null,
+              "tool_calls": [
+                {
+                  "id": "call_77fa23a1e067457780a8cbee",
+                  "type": "function",
+                  "function": {
+                    "name": "lookup",
+                    "arguments": "{\"key\":\"alpha\"}"
+                  }
+                }
+              ]
+            },
+            "finish_reason": "tool_calls"
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 89,
+          "completion_tokens": 16,
+          "total_tokens": 105
+        }
+      }
+    },
+    "tool_choice_none": {
+      "status": 200,
+      "body": {
+        "id": "chatcmpl-1798025437668",
+        "object": "chat.completion",
+        "created": 1798025437,
+        "model": "lfm3-1.7b-sub-m14",
+        "choices": [
+          {
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": "2"
+            },
+            "finish_reason": "stop"
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 25,
+          "completion_tokens": 1,
+          "total_tokens": 26
+        }
+      }
+    }
+  },
+  "ready": {
+    "requests": 0,
+    "tokens": 0,
+    "errors": 0,
+    "started": 1798025435.9334867,
+    "runner_alive": true,
+    "ready": "READY N=2 K=6 VT=7 slot_ctx=8208 batch_draft=0 dynk=1 KMIN=4 KMAX=6 K0=6 mid_n=2 mid_k=4 hi_k=2 mid2_k=0 max_slot_ctx=8208 caps=8208,8208 qorder=0 graph=0",
+    "slots": 2,
+    "max_ctx": 8192,
+    "slot_tiers": "",
+    "inflight": 0,
+    "peak_concurrent": 0
+  },
+  "bridge_exit": 0
+}

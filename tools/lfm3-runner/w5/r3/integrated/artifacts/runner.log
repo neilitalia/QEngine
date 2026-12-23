@@ -1,0 +1,8 @@
+[qeabi] stream-explicit gemm symbols loaded
+[mix] groups=14
+[kvq4] mode=packed-4bit
+[kvq4] direct packed attention enabled (no BF16 staging)
+[kvq4] batched multi-slot sliding attention enabled
+[slotmix] N=2 tiers=8208,8208 mem_free_MB=7648 mem_total_MB=11913
+[pfx] enabled entries=8 fam_entries=4 fams=2 fam_n=256 ch=256 pinned=1 cuts=256,512,1024
+[pfx] capture P=256 bytes=9068544 entry=0 fam=a:465f4249ca1a099f

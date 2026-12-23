@@ -1,0 +1,5 @@
+logs/
+*.o
+lfm3-mix-kv4-integrated
+lfm3-mix-*
+__pycache__/

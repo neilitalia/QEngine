@@ -4,6 +4,9 @@ Standalone LFM3-1.7B runner over the qengine INT4 checkpoint (`lfm3:int4` target
 plus a thin OpenAI-compatible bridge. This is the fast path we use for
 decode/prefill benchmarks and as the baseline for drafter experiments.
 
+Latest 16×128k merged server sources and results: `w5/r3/integrated/` (see its
+`RESULTS.md` and `MERGE_NOTES.md`). Quality calibration harness: `../lfm3-bench/`.
+
 ## Files
 
 - `lfm3_runner2.cu` — self-contained runner (loads `libqengine.so` via dlopen and uses

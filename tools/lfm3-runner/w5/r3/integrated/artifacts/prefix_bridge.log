@@ -1,0 +1,1 @@
+serving lfm3-1.7b-sub-m14 on 127.0.0.1:8131 runner=/home/neil/qengine-src-w5/r3/integrated/lfm3-mix-kv4-integrated ckpt=/mnt/nvme/lfm3-lab/lfm3-1.7b-sub-m14 ctx=8192 slots=2 tiers=uniform

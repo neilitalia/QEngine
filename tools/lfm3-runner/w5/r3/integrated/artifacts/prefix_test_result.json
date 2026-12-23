@@ -1,0 +1,23 @@
+{
+  "ready": "READY N=2 K=6 VT=7 slot_ctx=8208 batch_draft=0 dynk=1 KMIN=4 KMAX=6 K0=6 mid_n=2 mid_k=4 hi_k=2 mid2_k=0 max_slot_ctx=8208 caps=8208,8208 qorder=0 graph=0",
+  "statuses": [
+    200,
+    200,
+    200
+  ],
+  "contents": [
+    "ok",
+    "ok",
+    "ok"
+  ],
+  "content_exact": true,
+  "captures": [
+    "[pfx] capture P=512 bytes=12574720 entry=1 fam=a:5deb2563cc0e6301",
+    "[pfx] capture P=256 bytes=9068544 entry=2 fam=k:sess-A keyed",
+    "[pfx] capture P=512 bytes=12574720 entry=3 fam=k:sess-A keyed"
+  ],
+  "hits": [
+    "[pfx] hit rid=3 P=512 N=530 fam=k:sess-A"
+  ],
+  "summary": []
+}
