@@ -1,13 +1,10 @@
-# 2026-12-22 mixed-physical groups: 1=head 2=w2 4=attn(qkvg+o) 8=conv(in+out) 16=qkvg-only 32=o-only; read from model dir groups.txt or MIX_GROUPS env (default 15 with mix.json)
-
 src = open('/home/neil/share/lfm3-runner/lfm3_ld.cu').read()
 def rep(old, new, cnt=1):
     global src
     assert old in src, 'MISSING: ' + old[:90].replace('\n', ' | ')
     src = src.replace(old, new, cnt)
 
-rep('''struct W4 { int n = 0, k = 0; void* dq = nullptr; void* ds = nullptr; uint32_t* rq = nullptr; bf16* rs = nullptr; };''',
-    '''struct W4 { int n = 0, k = 0; void* dq = nullptr; void* ds = nullptr; uint32_t* rq = nullptr; bf16* rs = nullptr; int bits = 4; };''')
+# [gemv2] struct W4 now carries `int bits = 4;` in lfm3_spec.cu itself (no rep needed)
 
 rep('''static void (*g_gemm_s)(const void*, const void*, int, int, const void*, float*, int, void*);''',
     '''static void (*g_gemm_s)(const void*, const void*, int, int, const void*, float*, int, void*);
@@ -91,10 +88,18 @@ rep('''static inline void gemv_call(const W4& w, const void* x, float* y, int n,
     if (g_use_own)''')
 
 rep('''static inline void mm16(const W4& w, const void* x, float* y, int n, int k, int T, cudaStream_t st) {
+    if (T <= 8 && (gv2() & 4) && w.bits == 4 && n == VOCAB && k == HID) {
+        k_w4v<4, 4, 6, false><<<VOCAB / 16, 128, 0, st>>>((const uint4*)w.dq, (const bf16*)w.ds, (const bf16*)x, k, y, n, T, nullptr);
+        return;
+    }
     if (g_gemv16)''', '''static inline void mm16(const W4& w, const void* x, float* y, int n, int k, int T, cudaStream_t st) {
     if (w.bits == 8) {
         if (T <= 16) g_gemv_q8_s(w.dq, w.ds, n, k, (const bf16*)x, y, T, 0, (void*)st);
         else g_gemm_q8(w.dq, w.ds, n, k, (const bf16*)x, y, T, 0, 0, 0);
+        return;
+    }
+    if (T <= 8 && (gv2() & 4) && w.bits == 4 && n == VOCAB && k == HID) {
+        k_w4v<4, 4, 6, false><<<VOCAB / 16, 128, 0, st>>>((const uint4*)w.dq, (const bf16*)w.ds, (const bf16*)x, k, y, n, T, nullptr);
         return;
     }
     if (g_gemv16)''')

@@ -1,3 +1,5 @@
+# 2026-12-22 r2 merge: gemv2 PACKX/custom kernels (GV2=15 default) + draft2 lane + adaptive verify depth (no LDK => adaptive K in {4,5,6}; LDK=n forces fixed; LDADAPT=0/1; LDKMIN/LDKMAX)
+
 import sys
 src = open('/home/neil/share/lfm3-runner/lfm3_spec.cu').read()
 ld_extra = '''
@@ -11,26 +13,8 @@ def rep(old, new, cnt=1):
     assert old in src, 'MISSING: ' + old[:80].replace('\n', ' | ')
     src = src.replace(old, new, cnt)
 
-# 0) GLU-fused w13 gemv for small-T verify chunks (T <= 8); prefill keeps gemm + k_glu_batch
-rep('''        PPB("gemm_w13");
-        if (g_use_glu) mm16(l.w13g, S.px, S.pfb, W13_N, HID, T, st);
-        else mm16(l.w13, S.px, S.pfb, W13_N, HID, T, st);
-        PPE();
-        PPB("glu");
-        if (g_use_glu) k_glu_batch<<<(T * INTER + 255) / 256, 256, 0, st>>>(S.pfb, S.pact, T);
-        else k_silu_batch<<<(T * INTER + 255) / 256, 256, 0, st>>>(S.pfb, S.pact, T);
-        PPE();''', '''        PPB("gemm_w13");
-        bool ld_fuseglu = (g_use_glu && g_glu_s && T <= 8);
-        if (ld_fuseglu) g_glu_s(l.w13g.dq, l.w13g.ds, W13_N, HID, S.px, (float*)S.pact, T, 1, (void*)st);
-        else if (g_use_glu) mm16(l.w13g, S.px, S.pfb, W13_N, HID, T, st);
-        else mm16(l.w13, S.px, S.pfb, W13_N, HID, T, st);
-        PPE();
-        if (!ld_fuseglu) {
-            PPB("glu");
-            if (g_use_glu) k_glu_batch<<<(T * INTER + 255) / 256, 256, 0, st>>>(S.pfb, S.pact, T);
-            else k_silu_batch<<<(T * INTER + 255) / 256, 256, 0, st>>>(S.pfb, S.pact, T);
-            PPE();
-        }''')
+# 0) GLU-fused w13 gemv for small-T verify chunks (now in lfm3_spec.cu pref_chunk directly;
+#    [gemv2] adds the custom W4 GLU kernel + packed-fp16-x Q8 GEMV fast paths there)
 
 # 1) generic tap count + post-23 flag
 rep('''static int g_tap_on = 0;''', '''static int g_tap_on = 0;
@@ -58,12 +42,12 @@ rep('''        if (g_tap_on) {
         }''')
 # 4) post-loop tap capture (residual after layer 23)
 rep('''        PPB("post");
-        k_post_batch<<<T, 512, 0, st>>>(S.ph, S.pfb, l.post_ffn, nextw, EPS, S.px);
+        k_post_batch<<<T, 512, 0, st>>>(S.ph, S.pfb, l.post_ffn, nextw, EPS, S.px, px8 ? S.xpkx : nullptr);
         PPE();
         if (g_cap_mode == 2) cap_take(st, S.px + (size_t)(T - 1) * HID);
     }
 }''', '''        PPB("post");
-        k_post_batch<<<T, 512, 0, st>>>(S.ph, S.pfb, l.post_ffn, nextw, EPS, S.px);
+        k_post_batch<<<T, 512, 0, st>>>(S.ph, S.pfb, l.post_ffn, nextw, EPS, S.px, px8 ? S.xpkx : nullptr);
         PPE();
         if (g_cap_mode == 2) cap_take(st, S.px + (size_t)(T - 1) * HID);
     }
@@ -73,7 +57,10 @@ rep('''        PPB("post");
 # 5) insert LD code before main
 ld = ld.replace('''        g16(C.ob, L.wo, C.f_o, LD_D, LD_D, st);''','''        g16(C.ob, L.wo, C.f_o, LD_D, LD_D, st);''')
 # g_ldcap (LDDUMP) memcpy is part of ld_block.txt ld_draft now
+rep('''int main(int argc, char** argv) {''', '''int main(int argc, char** argv) {
+    if (getenv("LD_SPIN")) cudaSetDeviceFlags(cudaDeviceScheduleSpin);''')
 rep('''int main(int argc, char** argv) {''', ld_extra + ld + '''
+
 int main(int argc, char** argv) {''')
 
 # 6) LDSPEC branch before PREFDBG
@@ -147,6 +134,7 @@ branch = r'''    if (getenv("LDSPEC")) {
                 C.L[l].wup4 = load_w4(qst, b + "up.weight", LD_I, LD_D);
                 C.L[l].wdown4 = load_w4(qst, b + "down.weight", LD_D, LD_I);
                 C.L[l].wqkv4 = load_w4_concat_n(qst, {b + "q.weight", b + "k.weight", b + "v.weight"}, LD_D);
+                C.L[l].w13gu4 = load_w4_glu(qst, b + "gate.weight", b + "up.weight", LD_I, LD_D);
             }
         } else {
             C.fc = load_bf16(ldst, "fc.weight");
@@ -178,6 +166,10 @@ branch = r'''    if (getenv("LDSPEC")) {
         CK(cudaMemcpy(C.vocab, vocab.data(), vocab.size() * 4, cudaMemcpyHostToDevice));
         if (!ldq) { CK(cudaMalloc(&C.head, (size_t)LD_VD * LD_D * 2)); k_ld_gather_head<<<LD_VD, 256>>>(M.embed, C.vocab, C.head, LD_VD); }
         ld_alloc(C);
+        int* h_aa = nullptr; int* h_dv = nullptr; int* h_av = nullptr;
+        CK(cudaHostAlloc(&h_aa, 16, cudaHostAllocDefault));
+        CK(cudaHostAlloc(&h_dv, 32, cudaHostAllocDefault));
+        CK(cudaHostAlloc(&h_av, 32, cudaHostAllocDefault));
         if (getenv("LD_GEMV16")) g_gemv16 = 1;
         if (getenv("LDDUMP")) CK(cudaMalloc(&g_ldcap, (size_t)3 * 8 * LD_D * 4));
         CK(cudaMalloc(&g_gflog, (size_t)NLAYERS * 16 * HID * 2));
@@ -221,8 +213,20 @@ branch = r'''    if (getenv("LDSPEC")) {
         auto t0 = std::chrono::steady_clock::now();
         int prof = getenv("LDTIME") != nullptr;
         double t_draft = 0, t_ver = 0, t_enc = 0, t_save = 0, t_pref = 0, t_head2 = 0, t_rest = 0;
-        int K = 4; if (getenv("LDK")) { K = atoi(getenv("LDK")); if (K < 1) K = 1; if (K > 7) K = 7; }
+        double h_h2d = 0, h_gl = 0, h_d2h = 0, h_sync = 0;
+        int K = 4; bool adapt = true;
+        if (getenv("LDK")) { K = atoi(getenv("LDK")); if (K < 1) K = 1; if (K > 7) K = 7; adapt = false; }
+        if (getenv("LDADAPT")) adapt = atoi(getenv("LDADAPT")) != 0;
+        int KMIN = 4, KMAX = 6;
+        if (getenv("LDKMIN")) KMIN = atoi(getenv("LDKMIN"));
+        if (getenv("LDKMAX")) KMAX = atoi(getenv("LDKMAX"));
+        if (KMIN < 1) KMIN = 1;
+        if (KMAX > 7) KMAX = 7;
+        if (KMIN > KMAX) KMIN = KMAX;
+        if (!adapt) { KMIN = K; KMAX = K; }
+        else if (K < KMIN || K > KMAX) K = KMIN;
         int VT = K + 1;
+        int hi_streak = 0, lo_streak = 0;
         if (getenv("LD_PPROF")) {
             for (int i = 0; i < 32768; i++) cudaEventCreate(&g_pev[i]);
             g_pn = 0; g_pprof = 1;
@@ -284,6 +288,191 @@ branch = r'''    if (getenv("LDSPEC")) {
             }
             return 0;
         }
+        if (getenv("LDATTEST")) {
+            std::vector<float> qv((size_t)8 * 3072);
+            uint32_t stt = 12345u;
+            auto rndf = [&]() { stt = stt * 1664525u + 1013904223u; return ((int)(stt >> 9) % 2001 - 1000) / 300.f; };
+            for (auto& x : qv) x = rndf();
+            CK(cudaMemcpy(C.f_qkv, qv.data(), qv.size() * 4, cudaMemcpyHostToDevice));
+            std::vector<uint16_t> rk((size_t)3 * LD_WIN * 512), rv((size_t)3 * LD_WIN * 512);
+            for (size_t i = 0; i < rk.size(); i++) { float v = rndf(); uint32_t u = *reinterpret_cast<uint32_t*>(&v); rk[i] = (uint16_t)(u >> 16); }
+            for (size_t i = 0; i < rv.size(); i++) { float v = rndf(); uint32_t u = *reinterpret_cast<uint32_t*>(&v); rv[i] = (uint16_t)(u >> 16); }
+            CK(cudaMemcpy(C.kring, rk.data(), rk.size() * 2, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(C.vring, rv.data(), rv.size() * 2, cudaMemcpyHostToDevice));
+            std::vector<uint16_t> ob1((size_t)8 * LD_D), ob2((size_t)8 * LD_D);
+            int ctxs[] = {0, 1, 7, 31, 32, 33, 63, 64, 65, 127, 128, 129, 191, 255, 256, 512, 1000, 2047, 2048};
+            auto tm = [&](auto fn) {
+                for (int i = 0; i < 10; i++) fn();
+                CK(cudaDeviceSynchronize());
+                cudaEvent_t a, b; cudaEventCreate(&a); cudaEventCreate(&b);
+                cudaEventRecord(a);
+                for (int i = 0; i < 100; i++) fn();
+                cudaEventRecord(b); CK(cudaEventSynchronize(b));
+                float ms; cudaEventElapsedTime(&ms, a, b); cudaEventDestroy(a); cudaEventDestroy(b);
+                return ms * 1000.0 / 100.0;
+            };
+            for (int ctx : ctxs) {
+                int av = ctx; CK(cudaMemcpy(C.a_dev, &av, 4, cudaMemcpyHostToDevice));
+                CK(cudaMemset(C.ob, 0, (size_t)8 * LD_D * 2));
+                k_ld_attn2_ref<<<16, 256, 0, 0>>>(C.f_qkv, C.L[0].qnorm, C.L[0].knorm, g_ld_invf, C.a_dev, C.kring, C.vring, 8, C.ob);
+                CK(cudaDeviceSynchronize());
+                CK(cudaMemcpy(ob1.data(), C.ob, ob1.size() * 2, cudaMemcpyDeviceToHost));
+                float tr = tm([&]{ k_ld_attn2_ref<<<16, 256, 0, 0>>>(C.f_qkv, C.L[0].qnorm, C.L[0].knorm, g_ld_invf, C.a_dev, C.kring, C.vring, 8, C.ob); });
+                printf("LDATTEST ctx=%4d ref %.2f", ctx, tr);
+                for (int rpb : {8, 4, 42, 43, 2}) {
+                    CK(cudaMemset(C.hout, 0, (size_t)8 * LD_D * 2));
+                    if (rpb == 8) k_ld_attn2s<8,8><<<16, 256, 0, 0>>>(C.f_qkv, C.L[0].qnorm, C.L[0].knorm, g_ld_invf, C.a_dev, C.kring, C.vring, 8, C.hout);
+                    else if (rpb == 4) k_ld_attn2s<4,4><<<32, 128, 0, 0>>>(C.f_qkv, C.L[0].qnorm, C.L[0].knorm, g_ld_invf, C.a_dev, C.kring, C.vring, 8, C.hout);
+                    else if (rpb == 42) k_ld_attn2s<4,8><<<32, 256, 0, 0>>>(C.f_qkv, C.L[0].qnorm, C.L[0].knorm, g_ld_invf, C.a_dev, C.kring, C.vring, 8, C.hout);
+                    else if (rpb == 43) k_ld_attn2s<4,16><<<32, 512, 0, 0>>>(C.f_qkv, C.L[0].qnorm, C.L[0].knorm, g_ld_invf, C.a_dev, C.kring, C.vring, 8, C.hout);
+                    else k_ld_attn2s<2,2><<<64, 64, 0, 0>>>(C.f_qkv, C.L[0].qnorm, C.L[0].knorm, g_ld_invf, C.a_dev, C.kring, C.vring, 8, C.hout);
+                    CK(cudaDeviceSynchronize());
+                    CK(cudaMemcpy(ob2.data(), C.hout, ob2.size() * 2, cudaMemcpyDeviceToHost));
+                    int nd = 0, first = -1;
+                    for (size_t i = 0; i < ob1.size(); i++) if (ob1[i] != ob2[i]) { if (first < 0) first = (int)i; nd++; }
+                    float tv;
+                    if (rpb == 8) tv = tm([&]{ k_ld_attn2s<8,8><<<16, 256, 0, 0>>>(C.f_qkv, C.L[0].qnorm, C.L[0].knorm, g_ld_invf, C.a_dev, C.kring, C.vring, 8, C.hout); });
+                    else if (rpb == 4) tv = tm([&]{ k_ld_attn2s<4,4><<<32, 128, 0, 0>>>(C.f_qkv, C.L[0].qnorm, C.L[0].knorm, g_ld_invf, C.a_dev, C.kring, C.vring, 8, C.hout); });
+                    else if (rpb == 42) tv = tm([&]{ k_ld_attn2s<4,8><<<32, 256, 0, 0>>>(C.f_qkv, C.L[0].qnorm, C.L[0].knorm, g_ld_invf, C.a_dev, C.kring, C.vring, 8, C.hout); });
+                    else if (rpb == 43) tv = tm([&]{ k_ld_attn2s<4,16><<<32, 512, 0, 0>>>(C.f_qkv, C.L[0].qnorm, C.L[0].knorm, g_ld_invf, C.a_dev, C.kring, C.vring, 8, C.hout); });
+                    else tv = tm([&]{ k_ld_attn2s<2,2><<<64, 64, 0, 0>>>(C.f_qkv, C.L[0].qnorm, C.L[0].knorm, g_ld_invf, C.a_dev, C.kring, C.vring, 8, C.hout); });
+                    printf(" | rpb%d nd=%d %.2f", rpb, nd, tv);
+                }
+                printf("\n");
+            }
+            return 0;
+        }
+        if (getenv("LDGBENCH2")) {
+            auto tm = [&](auto fn) {
+                for (int i = 0; i < 20; i++) fn();
+                CK(cudaDeviceSynchronize());
+                cudaEvent_t a, b; cudaEventCreate(&a); cudaEventCreate(&b);
+                cudaEventRecord(a);
+                for (int i = 0; i < 200; i++) fn();
+                cudaEventRecord(b); CK(cudaEventSynchronize(b));
+                float ms; cudaEventElapsedTime(&ms, a, b); cudaEventDestroy(a); cudaEventDestroy(b);
+                return ms * 1000.0 / 200.0;
+            };
+            auto fill_rnd = [&](void* d, size_t n) {
+                std::vector<uint16_t> h(n);
+                uint32_t stt = 777u;
+                for (auto& x : h) { stt = stt * 1664525u + 1013904223u; float v = ((int)(stt >> 9) % 2001 - 1000) / 333.f; uint32_t u = *reinterpret_cast<uint32_t*>(&v); x = (uint16_t)(u >> 16); }
+                CK(cudaMemcpy(d, h.data(), n * 2, cudaMemcpyHostToDevice));
+            };
+            fill_rnd(C.b_x2, (size_t)8 * LD_D);
+            fill_rnd(C.b_act, (size_t)8 * LD_I);
+            LdLayer& L0 = C.L[0];
+            auto chk_shape = [&](const char* nm, const W4& w, int n, int k, const void* x, float* y, bool is_down) {
+                CK(cudaMemset(y, 0, (size_t)8 * n * 4));
+                g_gemv_s(w.dq, w.ds, n, k, x, y, 8, 0);
+                CK(cudaDeviceSynchronize());
+                std::vector<float> ref((size_t)8 * n);
+                CK(cudaMemcpy(ref.data(), y, ref.size() * 4, cudaMemcpyDeviceToHost));
+                auto launch = [&](int pt, int minb) {
+                    int tiles = n / 16;
+                    if (is_down) {
+                        if (pt == 1) k_ld_gemv4<4,12,1,0,1><<<tiles,128,0,0>>>((const uint4*)w.dq,(const bf16*)w.ds,(const bf16*)x,k,y,n,8);
+                        else if (pt == 2) k_ld_gemv4<4,12,2,0,2><<<tiles/2,256,0,0>>>((const uint4*)w.dq,(const bf16*)w.ds,(const bf16*)x,k,y,n,8);
+                        else k_ld_gemv4<4,12,1,0,4><<<tiles/4,512,0,0>>>((const uint4*)w.dq,(const bf16*)w.ds,(const bf16*)x,k,y,n,8);
+                    } else if (minb == 8) {
+                        if (pt == 1) k_ld_gemv4<4,4,8,0,1><<<tiles,128,0,0>>>((const uint4*)w.dq,(const bf16*)w.ds,(const bf16*)x,k,y,n,8);
+                        else if (pt == 2) k_ld_gemv4<4,4,4,0,2><<<tiles/2,256,0,0>>>((const uint4*)w.dq,(const bf16*)w.ds,(const bf16*)x,k,y,n,8);
+                        else if (pt == 4) k_ld_gemv4<4,4,2,0,4><<<tiles/4,512,0,0>>>((const uint4*)w.dq,(const bf16*)w.ds,(const bf16*)x,k,y,n,8);
+                        else k_ld_gemv4<4,4,1,0,8><<<tiles/8,1024,0,0>>>((const uint4*)w.dq,(const bf16*)w.ds,(const bf16*)x,k,y,n,8);
+                    } else {
+                        if (pt == 1) k_ld_gemv4<4,4,1,0,1><<<tiles,128,0,0>>>((const uint4*)w.dq,(const bf16*)w.ds,(const bf16*)x,k,y,n,8);
+                        else if (pt == 2) k_ld_gemv4<4,4,1,0,2><<<tiles/2,256,0,0>>>((const uint4*)w.dq,(const bf16*)w.ds,(const bf16*)x,k,y,n,8);
+                        else k_ld_gemv4<4,4,1,0,4><<<tiles/4,512,0,0>>>((const uint4*)w.dq,(const bf16*)w.ds,(const bf16*)x,k,y,n,8);
+                    }
+                };
+                auto run = [&](int pt, int minb) {
+                    CK(cudaMemset(y, 0, (size_t)8 * n * 4));
+                    launch(pt, minb);
+                    CK(cudaDeviceSynchronize());
+                    std::vector<float> got((size_t)8 * n);
+                    CK(cudaMemcpy(got.data(), y, got.size() * 4, cudaMemcpyDeviceToHost));
+                    int nd = 0; for (size_t i = 0; i < ref.size(); i++) if (ref[i] != got[i]) nd++;
+                    return nd;
+                };
+                int pts[4] = {1, 2, 4, 8};
+                for (int mi = 0; mi < (is_down ? 1 : 2); mi++) {
+                    int mb = is_down ? 1 : (mi == 0 ? 1 : 8);
+                    for (int pi = 0; pi < 3; pi++) {
+                        int pt = pts[pi];
+                        int nd = run(pt, mb);
+                        float tc = tm([&]{ launch(pt, mb); });
+                        printf("LDGBENCH2 %-5s n=%5d k=%4d minb=%d pt=%d  %.2f us  ndiff=%d\n", nm, n, k, mb, pt, tc, nd);
+                    }
+                }
+            };
+            chk_shape("qkv", L0.wqkv4, 3072, LD_D, C.b_x2, C.f_qkv, false);
+            chk_shape("wo", L0.wo4, LD_D, LD_D, C.b_x2, C.f_o, false);
+            chk_shape("down", L0.wdown4, LD_D, LD_I, C.b_act, C.f_o, true);
+            chk_shape("head", C.head4, LD_VD, LD_D, C.b_x2, C.f_logits, false);
+            // interleaved GLU vs current two-kernel gate+up_glu chain (and vs lib gate/up + k_ld_glu)
+            {
+                bf16* act_ref = nullptr; CK(cudaMalloc(&act_ref, (size_t)8 * LD_I * 2));
+                CK(cudaMemset(act_ref, 0, (size_t)8 * LD_I * 2));
+                g_gemv_s(L0.wgate4.dq, L0.wgate4.ds, LD_I, LD_D, C.b_x2, C.f_g, 8, 0);
+                g_gemv_s(L0.wup4.dq, L0.wup4.ds, LD_I, LD_D, C.b_x2, C.f_u, 8, 0);
+                k_ld_glu<<<dim3(24, 8), 256, 0, 0>>>(C.f_g, C.f_u, act_ref);
+                CK(cudaDeviceSynchronize());
+                std::vector<uint16_t> ref((size_t)8 * LD_I);
+                CK(cudaMemcpy(ref.data(), act_ref, ref.size() * 2, cudaMemcpyDeviceToHost));
+                auto launchi = [&](int pt) {
+                    int tiles = LD_I / 8;
+                    if (pt == 1) k_ld_gemv4i<4,4,8,1><<<tiles,128,0,0>>>((const uint4*)L0.w13gu4.dq,(const bf16*)L0.w13gu4.ds,C.b_x2,LD_D,C.b_act,LD_I,8);
+                    else if (pt == 2) k_ld_gemv4i<4,4,4,2><<<tiles/2,256,0,0>>>((const uint4*)L0.w13gu4.dq,(const bf16*)L0.w13gu4.ds,C.b_x2,LD_D,C.b_act,LD_I,8);
+                    else if (pt == 4) k_ld_gemv4i<4,4,2,4><<<tiles/4,512,0,0>>>((const uint4*)L0.w13gu4.dq,(const bf16*)L0.w13gu4.ds,C.b_x2,LD_D,C.b_act,LD_I,8);
+                    else k_ld_gemv4i<4,4,1,8><<<tiles/8,1024,0,0>>>((const uint4*)L0.w13gu4.dq,(const bf16*)L0.w13gu4.ds,C.b_x2,LD_D,C.b_act,LD_I,8);
+                };
+                auto runi = [&](int pt) {
+                    CK(cudaMemset(C.b_act, 0, (size_t)8 * LD_I * 2));
+                    launchi(pt);
+                    CK(cudaDeviceSynchronize());
+                    std::vector<uint16_t> got((size_t)8 * LD_I);
+                    CK(cudaMemcpy(got.data(), C.b_act, got.size() * 2, cudaMemcpyDeviceToHost));
+                    int nd = 0; for (size_t i = 0; i < ref.size(); i++) if (ref[i] != got[i]) nd++;
+                    return nd;
+                };
+                for (int pt : {1, 2, 4, 8}) {
+                    int nd = runi(pt);
+                    float tc = tm([&]{ launchi(pt); });
+                    printf("LDGBENCH2 inter n=%d k=%4d pt=%d  %.2f us  ndiff=%d\n", 2 * LD_I, LD_D, pt, tc, nd);
+                }
+                float t2 = tm([&]{
+                    k_ld_gemv4<4,4,8,0,1><<<LD_I/16,128,0,0>>>((const uint4*)L0.wgate4.dq,(const bf16*)L0.wgate4.ds,C.b_x2,LD_D,C.f_g,LD_I,8);
+                    k_ld_gemv4<4,4,8,1,1><<<LD_I/16,128,0,0>>>((const uint4*)L0.wup4.dq,(const bf16*)L0.wup4.ds,C.b_x2,LD_D,C.f_u,LD_I,8,C.f_g,C.b_act);
+                });
+                printf("LDGBENCH2 chain gate+up_glu 2 launches: %.2f us\n", t2);
+                CK(cudaFree(act_ref));
+            }
+            return 0;
+        }
+        if (getenv("LDTBENCH")) {
+            int av = ctx_len + 128, anv = anchor;
+            CK(cudaMemcpy(C.a_dev, &av, 4, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(C.anc_dev, &anv, 4, cudaMemcpyHostToDevice));
+            auto tm = [&](auto fn) {
+                for (int i = 0; i < 20; i++) fn();
+                CK(cudaDeviceSynchronize());
+                cudaEvent_t a, b; cudaEventCreate(&a); cudaEventCreate(&b);
+                cudaEventRecord(a);
+                for (int i = 0; i < 200; i++) fn();
+                cudaEventRecord(b); CK(cudaEventSynchronize(b));
+                float ms; cudaEventElapsedTime(&ms, a, b); cudaEventDestroy(a); cudaEventDestroy(b);
+                return ms * 1000.0 / 200.0;
+            };
+            float ti = tm([&]{ k_ld_init_rmsw<<<8, 256, 0, 0>>>(M.embed, C.anc_dev, C.gain, C.ctxring, C.a_dev, C.maskbuf, C.L[0].n1, C.h, C.b_x2); });
+            float ta = tm([&]{ k_ld_addrmsw<<<8, 256, 0, 0>>>(C.h, C.f_o, C.L[0].n2, C.b_x2); });
+            float tg = tm([&]{ k_ld_argmax<<<8, 1024, 0, 0>>>(C.f_logits, LD_VD, C.dev_tok, C.vocab, C.dev_margin); });
+            float tn = tm([&]{ k_ld_attn2s<4,8><<<32, 256, 0, 0>>>(C.f_qkv, C.L[0].qnorm, C.L[0].knorm, g_ld_invf, C.a_dev, C.kring, C.vring, 8, C.ob); });
+            float tr = tm([&]{ k_ld_attn2_ref<<<16, 256, 0, 0>>>(C.f_qkv, C.L[0].qnorm, C.L[0].knorm, g_ld_invf, C.a_dev, C.kring, C.vring, 8, C.ob); });
+            float ta2 = tm([&]{ k_ld_addrmsw_p<2><<<4, 512, 0, 0>>>(C.h, C.f_o, C.L[0].n2, C.b_x2); });
+            float ta4 = tm([&]{ k_ld_addrmsw_p<4><<<2, 1024, 0, 0>>>(C.h, C.f_o, C.L[0].n2, C.b_x2); });
+            printf("LDTBENCH init %.2f addrmsw %.2f p2 %.2f p4 %.2f argmax %.2f attn128 %.2f ref %.2f us\n", ti, ta, ta2, ta4, tg, tn, tr);
+            return 0;
+        }
         if (getenv("LDABENCH")) {
             int dctx = 0; if (getenv("LDABENCH_CTX")) dctx = atoi(getenv("LDABENCH_CTX"));
             CK(cudaMemset(C.ctxring, 0, (size_t)LD_WIN * LD_D * 2));
@@ -292,10 +481,10 @@ branch = r'''    if (getenv("LDSPEC")) {
             CK(cudaMemset(C.f_qkv, 0, (size_t)16 * 3072 * 4));
             int av = ctx_len + dctx; CK(cudaMemcpy(C.a_dev, &av, 4, cudaMemcpyHostToDevice));
             cudaEvent_t a, b; cudaEventCreate(&a); cudaEventCreate(&b);
-            for (int r = 0; r < 10; r++) k_ld_attn2<<<16, 256, 0, 0>>>(C.f_qkv, C.L[0].qnorm, C.L[0].knorm, g_ld_invf, C.a_dev, C.kring, C.vring, 8, C.ob);
+            for (int r = 0; r < 10; r++) k_ld_attn2s<4,8><<<32, 256, 0, 0>>>(C.f_qkv, C.L[0].qnorm, C.L[0].knorm, g_ld_invf, C.a_dev, C.kring, C.vring, 8, C.ob);
             CK(cudaDeviceSynchronize());
             cudaEventRecord(a);
-            for (int r = 0; r < 200; r++) k_ld_attn2<<<16, 256, 0, 0>>>(C.f_qkv, C.L[0].qnorm, C.L[0].knorm, g_ld_invf, C.a_dev, C.kring, C.vring, 8, C.ob);
+            for (int r = 0; r < 200; r++) k_ld_attn2s<4,8><<<32, 256, 0, 0>>>(C.f_qkv, C.L[0].qnorm, C.L[0].knorm, g_ld_invf, C.a_dev, C.kring, C.vring, 8, C.ob);
             cudaEventRecord(b); CK(cudaEventSynchronize(b));
             float ms; cudaEventElapsedTime(&ms, a, b);
             printf("LDABENCH attn2 ctx=%d: %.2f us/launch\n", dctx, ms * 1000.0 / 200);
@@ -339,17 +528,58 @@ branch = r'''    if (getenv("LDSPEC")) {
         int hist[9] = {0};
         int use_g = getenv("LD_NOGRAPH") == nullptr;
         cudaStream_t cs; CK(cudaStreamCreate(&cs));
-        cudaGraph_t g_gg_d = nullptr, g_gg_v = nullptr;
-        cudaGraphExec_t g_ge_d = nullptr, g_ge_v = nullptr;
+        cudaStream_t vs; CK(cudaStreamCreateWithFlags(&vs, cudaStreamNonBlocking));
+        cudaEvent_t ev_fork[8] = {nullptr}, ev_join[8] = {nullptr};
+        for (int kk = 0; kk < 8; kk++) {
+            CK(cudaEventCreateWithFlags(&ev_fork[kk], cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&ev_join[kk], cudaEventDisableTiming));
+        }
+        cudaGraph_t g_gg_d = nullptr, g_gg_v[8] = {nullptr};
+        cudaGraphExec_t g_ge_d = nullptr, g_ge_v[8] = {nullptr};
+        if (use_g) {
+            CK(cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal));
+            ld_draft(C, M.embed, cs);
+            CK(cudaStreamEndCapture(cs, &g_gg_d));
+            CK(cudaGraphInstantiate(&g_ge_d, g_gg_d, 0));
+            for (int kk = KMIN; kk <= KMAX; kk++) {
+                int t2 = kk + 1;
+                CK(cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal));
+                pref_chunk(M, S, invf_full, invf_slide, seqs, g_p0d, t2, cs);
+                if (C.quant && !getenv("LD_NOENCDEV") && !getenv("LD_NOENCOV")) {
+                    CK(cudaEventRecord(ev_fork[kk], cs));
+                    CK(cudaStreamWaitEvent(vs, ev_fork[kk], 0));
+                    ld_encode_dev(C, t2, vs);
+                    CK(cudaEventRecord(ev_join[kk], vs));
+                }
+                mm16(M.head, S.px, vlog, VOCAB, HID, t2, cs);
+                k_argmax_rows<<<t2, 1024, 0, cs>>>(vlog, VOCAB, t2, varg);
+                if (C.quant && !getenv("LD_NOENCDEV")) {
+                    if (!getenv("LD_NOENCOV")) CK(cudaStreamWaitEvent(cs, ev_join[kk], 0));
+                    else ld_encode_dev(C, t2, cs);
+                }
+                CK(cudaStreamEndCapture(cs, &g_gg_v[kk]));
+                CK(cudaGraphInstantiate(&g_ge_v[kk], g_gg_v[kk], 0));
+            }
+            CK(cudaStreamSynchronize(cs));
+        }
+        t0 = std::chrono::steady_clock::now();
         while ((int)out.size() < genlen_s) {
+            VT = K + 1;
             auto tp0 = std::chrono::steady_clock::now();
             int dv[8]; float marg[8];
-            CK(cudaMemcpyAsync(C.anc_dev, &anchor, 4, cudaMemcpyHostToDevice, cs));
-            CK(cudaMemcpyAsync(C.a_dev, &ctx_len, 4, cudaMemcpyHostToDevice, cs));
+            auto hq = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+            h_aa[0] = anchor; h_aa[1] = ctx_len; h_aa[2] = ctx_len;
+            CK(cudaMemcpyAsync(C.anc_dev, h_aa, 8, cudaMemcpyHostToDevice, cs));
+            auto th1 = std::chrono::steady_clock::now();
             if (!g_ge_d) ld_draft(C, M.embed, cs);
             else CK(cudaGraphLaunch(g_ge_d, cs));
-            CK(cudaMemcpyAsync(dv, C.dev_tok, 32, cudaMemcpyDeviceToHost, cs));
+            auto th2 = std::chrono::steady_clock::now();
+            CK(cudaMemcpyAsync(h_dv, C.dev_tok, 32, cudaMemcpyDeviceToHost, cs));
+            auto th3 = std::chrono::steady_clock::now();
             CK(cudaStreamSynchronize(cs));
+            auto th4 = std::chrono::steady_clock::now();
+            h_h2d += hq(tp0, th1); h_gl += hq(th1, th2); h_d2h += hq(th2, th3); h_sync += hq(th3, th4);
+            std::memcpy(dv, h_dv, 32);
             if (rounds == 0 && getenv("LDDUMP") && g_ldcap) {
                 FILE* f = fopen(getenv("LDDUMP"), "wb");
                 int hdr[4] = {ctx_len, anchor, P, 0}; fwrite(hdr, 4, 4, f);
@@ -377,20 +607,21 @@ branch = r'''    if (getenv("LDSPEC")) {
             k_ld_save_all<<<dim3(32, NLAYERS), 256>>>(g_ld_savelay, ctx_len);
             auto tp3 = std::chrono::steady_clock::now();
             CK(cudaMemcpyAsync(seqs + ctx_len, vt, VT * 4, cudaMemcpyHostToDevice, cs));
-            CK(cudaMemcpyAsync(g_p0d, &ctx_len, 4, cudaMemcpyHostToDevice, cs));
+            CK(cudaMemcpyAsync(g_p0d, h_aa + 2, 4, cudaMemcpyHostToDevice, cs));
             auto tp3b = tp3;
-            if (!g_ge_v) {
+            if (!g_ge_v[K]) {
                 pref_chunk(M, S, invf_full, invf_slide, seqs, g_p0d, VT, cs);
                 if (getenv("LD_BF16HEAD")) g16(S.px, M.embed, vlog, VOCAB, HID, 0);
                 else mm16(M.head, S.px, vlog, VOCAB, HID, VT, cs);
                 k_argmax_rows<<<VT, 1024, 0, cs>>>(vlog, VOCAB, VT, varg);
-                if (C.quant) ld_encode_dev(C, VT, cs);
+                if (C.quant && !getenv("LD_NOENCDEV")) ld_encode_dev(C, VT, cs);
             } else {
-                CK(cudaGraphLaunch(g_ge_v, cs));
+                CK(cudaGraphLaunch(g_ge_v[K], cs));
             }
             int av[8];
-            CK(cudaMemcpyAsync(av, varg, VT * 4, cudaMemcpyDeviceToHost, cs));
+            CK(cudaMemcpyAsync(h_av, varg, VT * 4, cudaMemcpyDeviceToHost, cs));
             CK(cudaStreamSynchronize(cs));
+            std::memcpy(av, h_av, VT * 4);
             auto tp4 = std::chrono::steady_clock::now();
             int n_acc = 0;
             while (n_acc < K && av[n_acc] == dv[n_acc + 1]) n_acc++;
@@ -423,27 +654,23 @@ branch = r'''    if (getenv("LDSPEC")) {
                 t_draft += msx(tp0, tp1); t_save += msx(tp2, tp3); t_ver += msx(tp3, tp4); t_enc += msx(tp6, tp7);
                 t_pref += msx(tp3, tp3b); t_head2 += msx(tp3b, tp4); t_rest += msx(tp4, tp6); }
             ctx_len = newlen; anchor = next_anchor;
-            if (use_g && !g_ge_d && rounds >= 1) {
-                CK(cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal));
-                ld_draft(C, M.embed, cs);
-                CK(cudaStreamEndCapture(cs, &g_gg_d));
-                CK(cudaGraphInstantiate(&g_ge_d, g_gg_d, 0));
-                CK(cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal));
-                pref_chunk(M, S, invf_full, invf_slide, seqs, g_p0d, VT, cs);
-                mm16(M.head, S.px, vlog, VOCAB, HID, VT, cs);
-                k_argmax_rows<<<VT, 1024, 0, cs>>>(vlog, VOCAB, VT, varg);
-                if (C.quant) ld_encode_dev(C, VT, cs);
-                CK(cudaStreamEndCapture(cs, &g_gg_v));
-                CK(cudaGraphInstantiate(&g_ge_v, g_gg_v, 0));
-                CK(cudaStreamSynchronize(cs));
+            if (adapt) {
+                int Kold = K;
+                if (n_acc == Kold) hi_streak++; else hi_streak = 0;
+                if (n_acc + 2 <= Kold) lo_streak++; else lo_streak = 0;
+                if (hi_streak >= 2 && K < KMAX) { K++; hi_streak = 0; lo_streak = 0; }
+                else if (lo_streak >= 3 && K > KMIN) { K--; hi_streak = 0; lo_streak = 0; }
+                if (getenv("LDADAPTLOG")) fprintf(stderr, "ADAPT round=%d n_acc=%d K=%d->%d\n", rounds, n_acc, Kold, K);
             }
         }
         auto t1 = std::chrono::steady_clock::now();
         double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        if (prof) printf("LDTIME per-round ms: draft %.2f save %.2f verify %.2f (pref %.2f head %.2f) rest %.2f encode %.2f (of %.2f total) K=%d hist %d %d %d %d %d %d %d %d\n",
+        if (prof) printf("LDTIME per-round ms: draft %.3f save %.3f verify %.3f (pref %.3f head %.3f) rest %.3f encode %.3f (of %.3f total) K=%d hist %d %d %d %d %d %d %d %d\n",
                          t_draft / rounds, t_save / rounds, t_ver / rounds, t_pref / rounds, t_head2 / rounds,
                          (t_rest - t_enc) / rounds, t_enc / rounds, ms / rounds, K,
                          hist[0], hist[1], hist[2], hist[3], hist[4], hist[5], hist[6], hist[7]);
+        if (prof) printf("LDHOST per-round ms: h2d %.3f launch %.3f d2h %.3f sync %.3f (draft total %.3f)\n",
+                         h_h2d / rounds, h_gl / rounds, h_d2h / rounds, h_sync / rounds, t_draft / rounds);
         printf("LDSPEC gen=%d in %.1f ms -> %.1f tok/s (%.2f ms/round) rounds=%d acc=%d acc/round=%.2f tok/round=%.2f\n",
                genlen_s, ms, genlen_s / (ms / 1000.0), rounds ? ms / rounds : 0.0, rounds, acc_tot,
                rounds ? (double)acc_tot / rounds : 0.0, rounds ? (double)genlen_s / rounds : 0.0);
