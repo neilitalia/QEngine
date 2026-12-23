@@ -72,15 +72,7 @@ rep('''        PPB("post");
 
 # 5) insert LD code before main
 ld = ld.replace('''        g16(C.ob, L.wo, C.f_o, LD_D, LD_D, st);''','''        g16(C.ob, L.wo, C.f_o, LD_D, LD_D, st);''')
-old_cap = '''        ldmm(C, L.wdown4, L.wdown, C.b_act, C.f_o, LD_D, LD_I, 8, st);
-        k_ld_addh<<<8, 256, 0, st>>>(C.h, C.f_o);
-    }'''
-new_cap = '''        ldmm(C, L.wdown4, L.wdown, C.b_act, C.f_o, LD_D, LD_I, 8, st);
-        k_ld_addh<<<8, 256, 0, st>>>(C.h, C.f_o);
-        if (g_ldcap) CK(cudaMemcpyAsync(g_ldcap + (size_t)l * 8 * LD_D, C.h, 8 * LD_D * 4, cudaMemcpyDeviceToDevice, st));
-    }'''
-assert old_cap in ld
-ld = ld.replace(old_cap, new_cap, 1)
+# g_ldcap (LDDUMP) memcpy is part of ld_block.txt ld_draft now
 rep('''int main(int argc, char** argv) {''', ld_extra + ld + '''
 int main(int argc, char** argv) {''')
 
@@ -105,11 +97,44 @@ branch = r'''    if (getenv("LDSPEC")) {
             std::memcpy(sc.data(), ts.data, ts.nbytes);
             return repack_host(pk, sc, N, K);
         };
+        auto load_w4_concat_n = [&](SafeTensors& q, const std::vector<std::string>& bs, int K) -> W4 {
+            int rows = 0; std::vector<int32_t> pk; std::vector<uint16_t> sc;
+            for (auto& b : bs) {
+                const TensorInfo& tp = q.get(b + ".weight_packed");
+                const TensorInfo& ts = q.get(b + ".weight_scale");
+                int N = (int)(ts.nbytes / 2) / (K / 128);
+                if ((int)(tp.nbytes / 4) != N * (K / 8) || (int)(ts.nbytes / 2) != N * (K / 128)) { fprintf(stderr, "concat size %s\n", b.c_str()); exit(1); }
+                pk.insert(pk.end(), (const int32_t*)tp.data, (const int32_t*)tp.data + (size_t)N * (K / 8));
+                sc.insert(sc.end(), (const uint16_t*)ts.data, (const uint16_t*)ts.data + (size_t)N * (K / 128));
+                rows += N;
+            }
+            return repack_host(pk, sc, rows, K);
+        };
+        auto load_w4_glu = [&](SafeTensors& q, const std::string& b1, const std::string& b3, int N, int K) -> W4 {
+            const TensorInfo& p1 = q.get(b1 + ".weight_packed"); const TensorInfo& s1 = q.get(b1 + ".weight_scale");
+            const TensorInfo& p3 = q.get(b3 + ".weight_packed"); const TensorInfo& s3 = q.get(b3 + ".weight_scale");
+            int W = K / 8, SW = K / 128;
+            if ((int)(p1.nbytes / 4) != N * W || (int)(p3.nbytes / 4) != N * W || (int)(s1.nbytes / 2) != N * SW || (int)(s3.nbytes / 2) != N * SW) { fprintf(stderr, "glu size %s\n", b1.c_str()); exit(1); }
+            std::vector<int32_t> pk((size_t)2 * N * W); std::vector<uint16_t> sc((size_t)2 * N * SW);
+            const int32_t* a = (const int32_t*)p1.data; const int32_t* b = (const int32_t*)p3.data;
+            const uint16_t* sa = (const uint16_t*)s1.data; const uint16_t* sb = (const uint16_t*)s3.data;
+            for (int blk = 0; blk < N / 8; blk++)
+                for (int r = 0; r < 8; r++) {
+                    int src = blk * 8 + r, dstg = blk * 16 + r, dstu = blk * 16 + 8 + r;
+                    std::memcpy(&pk[(size_t)dstg * W], &a[(size_t)src * W], (size_t)W * 4);
+                    std::memcpy(&pk[(size_t)dstu * W], &b[(size_t)src * W], (size_t)W * 4);
+                    std::memcpy(&sc[(size_t)dstg * SW], &sa[(size_t)src * SW], (size_t)SW * 2);
+                    std::memcpy(&sc[(size_t)dstu * SW], &sb[(size_t)src * SW], (size_t)SW * 2);
+                }
+            return repack_host(pk, sc, 2 * N, K);
+        };
         if (ldq) {
             C.quant = 1;
             SafeTensors qst; qst.open(std::string(lddir) + "/model.int4.safetensors");
             C.fc4 = load_w4(qst, "fc.weight", LD_D, LD_I);
             C.head4 = load_w4(qst, "head", LD_VD, LD_D);
+            C.kv3_4 = load_w4_concat_n(qst, {"layers.0.k.weight", "layers.1.k.weight", "layers.2.k.weight",
+                                             "layers.0.v.weight", "layers.1.v.weight", "layers.2.v.weight"}, LD_D);
             for (int l = 0; l < 3; l++) {
                 char nb[64]; snprintf(nb, sizeof nb, "layers.%d.", l); std::string b(nb);
                 C.L[l].n1 = load_bf16(ldst, b + "n1.weight"); C.L[l].n2 = load_bf16(ldst, b + "n2.weight");
@@ -121,6 +146,7 @@ branch = r'''    if (getenv("LDSPEC")) {
                 C.L[l].wgate4 = load_w4(qst, b + "gate.weight", LD_I, LD_D);
                 C.L[l].wup4 = load_w4(qst, b + "up.weight", LD_I, LD_D);
                 C.L[l].wdown4 = load_w4(qst, b + "down.weight", LD_D, LD_I);
+                C.L[l].wqkv4 = load_w4_concat_n(qst, {b + "q.weight", b + "k.weight", b + "v.weight"}, LD_D);
             }
         } else {
             C.fc = load_bf16(ldst, "fc.weight");
@@ -158,6 +184,19 @@ branch = r'''    if (getenv("LDSPEC")) {
         CK(cudaMalloc(&g_bakK, (size_t)NLAYERS * 16 * 512 * 2));
         CK(cudaMalloc(&g_bakV, (size_t)NLAYERS * 16 * 512 * 2));
         CK(cudaMalloc(&g_bakC, (size_t)NLAYERS * HID * 6 * 2));
+        {
+            std::vector<LdSaveLay> hsl(NLAYERS);
+            for (int l = 0; l < NLAYERS; l++) {
+                Layer& L = M.L[l];
+                hsl[l].kind = L.kind; hsl[l].S = L.maxseq; hsl[l].gflog = g_gflog + (size_t)l * 16 * HID;
+                if (L.kind == 0) { hsl[l].state = L.conv_state; hsl[l].kc = nullptr; hsl[l].vc = nullptr;
+                    hsl[l].bk = g_bakC + (size_t)l * HID * 6; hsl[l].bv = nullptr; }
+                else { hsl[l].state = nullptr; hsl[l].kc = L.kc; hsl[l].vc = L.vc;
+                    hsl[l].bk = g_bakK + (size_t)l * 16 * 512; hsl[l].bv = g_bakV + (size_t)l * 16 * 512; }
+            }
+            CK(cudaMalloc(&g_ld_savelay, sizeof(LdSaveLay) * NLAYERS));
+            CK(cudaMemcpy(g_ld_savelay, hsl.data(), sizeof(LdSaveLay) * NLAYERS, cudaMemcpyHostToDevice));
+        }
         int P = (int)ids.size();
         int maxctx = P + genlen + 32; if (maxctx < 64) maxctx = 64;
         CK(cudaMalloc(&g_feat, (size_t)maxctx * 3 * HID * 2));
@@ -206,6 +245,97 @@ branch = r'''    if (getenv("LDSPEC")) {
                 printf("  %-14s n=%4d sum %8.3f ms  avg %7.2f us\n", ps[i].n, ps[i].cnt, ps[i].sum, ps[i].sum * 1000.0 / ps[i].cnt);
             return 0;
         }
+        if (getenv("LDGBENCH")) {
+            auto tm = [&](auto fn) {
+                for (int i = 0; i < 20; i++) fn();
+                CK(cudaDeviceSynchronize());
+                cudaEvent_t a, b; cudaEventCreate(&a); cudaEventCreate(&b);
+                cudaEventRecord(a);
+                for (int i = 0; i < 200; i++) fn();
+                cudaEventRecord(b); CK(cudaEventSynchronize(b));
+                float ms; cudaEventElapsedTime(&ms, a, b); cudaEventDestroy(a); cudaEventDestroy(b);
+                return ms * 1000.0 / 200.0;
+            };
+            auto chk = [&](const char* nm, int n, int k, const W4& w, const void* x, float* y) {
+                CK(cudaMemset(y, 0, (size_t)8 * n * 4));
+                g_gemv_s(w.dq, w.ds, n, k, x, y, 8, 0);
+                CK(cudaDeviceSynchronize());
+                std::vector<float> ref((size_t)8 * n);
+                CK(cudaMemcpy(ref.data(), y, (size_t)8 * n * 4, cudaMemcpyDeviceToHost));
+                CK(cudaMemset(y, 0, (size_t)8 * n * 4));
+                float tc;
+                if (k == LD_D) tc = tm([&]{ k_ld_gemv4<4, 4, 1><<<n / 16, 128, 0, 0>>>((const uint4*)w.dq, (const bf16*)w.ds, (const bf16*)x, k, y, n, 8); });
+                else tc = tm([&]{ k_ld_gemv4<4, 12, 1><<<n / 16, 128, 0, 0>>>((const uint4*)w.dq, (const bf16*)w.ds, (const bf16*)x, k, y, n, 8); });
+                CK(cudaDeviceSynchronize());
+                std::vector<float> got((size_t)8 * n);
+                CK(cudaMemcpy(got.data(), y, (size_t)8 * n * 4, cudaMemcpyDeviceToHost));
+                int nd = 0; for (size_t i = 0; i < ref.size(); i++) if (ref[i] != got[i]) nd++;
+                float tl = tm([&]{ g_gemv_s(w.dq, w.ds, n, k, x, y, 8, 0); });
+                printf("LDGBENCH %-6s n=%5d k=%4d lib %.2f us  custom %.2f us  ndiff=%d\n", nm, n, k, tl, tc, nd);
+            };
+            LdLayer& L0 = C.L[0];
+            if (C.quant) {
+                chk("qkv", 3072, LD_D, L0.wqkv4, C.b_x2, C.f_qkv);
+                chk("gate", LD_I, LD_D, L0.wgate4, C.b_x2, C.f_g);
+                chk("up", LD_I, LD_D, L0.wup4, C.b_x2, C.f_u);
+                chk("wo", LD_D, LD_D, L0.wo4, C.b_x2, C.f_o);
+                chk("down", LD_D, LD_I, L0.wdown4, C.b_act, C.f_o);
+                chk("head", LD_VD, LD_D, C.head4, C.b_x2, C.f_logits);
+            }
+            return 0;
+        }
+        if (getenv("LDABENCH")) {
+            int dctx = 0; if (getenv("LDABENCH_CTX")) dctx = atoi(getenv("LDABENCH_CTX"));
+            CK(cudaMemset(C.ctxring, 0, (size_t)LD_WIN * LD_D * 2));
+            CK(cudaMemset(C.kring, 0, (size_t)3 * LD_WIN * 512 * 2));
+            CK(cudaMemset(C.vring, 0, (size_t)3 * LD_WIN * 512 * 2));
+            CK(cudaMemset(C.f_qkv, 0, (size_t)16 * 3072 * 4));
+            int av = ctx_len + dctx; CK(cudaMemcpy(C.a_dev, &av, 4, cudaMemcpyHostToDevice));
+            cudaEvent_t a, b; cudaEventCreate(&a); cudaEventCreate(&b);
+            for (int r = 0; r < 10; r++) k_ld_attn2<<<16, 256, 0, 0>>>(C.f_qkv, C.L[0].qnorm, C.L[0].knorm, g_ld_invf, C.a_dev, C.kring, C.vring, 8, C.ob);
+            CK(cudaDeviceSynchronize());
+            cudaEventRecord(a);
+            for (int r = 0; r < 200; r++) k_ld_attn2<<<16, 256, 0, 0>>>(C.f_qkv, C.L[0].qnorm, C.L[0].knorm, g_ld_invf, C.a_dev, C.kring, C.vring, 8, C.ob);
+            cudaEventRecord(b); CK(cudaEventSynchronize(b));
+            float ms; cudaEventElapsedTime(&ms, a, b);
+            printf("LDABENCH attn2 ctx=%d: %.2f us/launch\n", dctx, ms * 1000.0 / 200);
+            return 0;
+        }
+        if (getenv("LDDPROF")) {
+            int dctx = 0; if (getenv("LDDPROF_CTX")) dctx = atoi(getenv("LDDPROF_CTX"));
+            CK(cudaMemset(C.ctxring, 0, (size_t)LD_WIN * LD_D * 2));
+            CK(cudaMemset(C.kring, 0, (size_t)3 * LD_WIN * 512 * 2));
+            CK(cudaMemset(C.vring, 0, (size_t)3 * LD_WIN * 512 * 2));
+            for (int i = 0; i < 128; i++) cudaEventCreate(&g_ldpev[i]);
+            int av = ctx_len + dctx, anv = anchor;
+            CK(cudaMemcpy(C.a_dev, &av, 4, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(C.anc_dev, &anv, 4, cudaMemcpyHostToDevice));
+            for (int r = 0; r < 4; r++) ld_draft(C, M.embed, 0);
+            CK(cudaDeviceSynchronize());
+            enum { LDREP = 30, LDSMAX = 64 };
+            double ssum[LDSMAX]; int scnt[LDSMAX];
+            for (int i = 0; i < LDSMAX; i++) { ssum[i] = 0; scnt[i] = 0; }
+            const char* lbl[LDSMAX]; int nst = 0;
+            for (int r = 0; r < LDREP; r++) {
+                g_ldpn = 0; g_ldprof = 1;
+                ld_draft(C, M.embed, 0);
+                g_ldprof = 0;
+                CK(cudaDeviceSynchronize());
+                if (r == 0) { nst = g_ldpn; for (int i = 0; i < nst; i++) lbl[i] = g_ldplbl[i]; }
+                for (int i = 0; i + 1 < g_ldpn && i < LDSMAX; i++) {
+                    float el = 0; cudaEventElapsedTime(&el, g_ldpev[i], g_ldpev[i + 1]);
+                    ssum[i] += el; scnt[i]++;
+                }
+            }
+            double tots = 0;
+            printf("LDDPROF ctx=%d (a=%d) ungraphed, %d reps, stages=%d\n", dctx, av, LDREP, nst - 1);
+            for (int i = 0; i + 1 < nst && i < LDSMAX; i++) {
+                printf("  %-8s n=%2d  sum %7.3f ms  avg %7.2f us\n", lbl[i], scnt[i], ssum[i], ssum[i] * 1000.0 / (scnt[i] ? scnt[i] : 1));
+                tots += ssum[i];
+            }
+            printf("LDDPROF total stages %.3f ms/round (ungraphed+events)\n", tots / LDREP);
+            return 0;
+        }
         int hist[9] = {0};
         int use_g = getenv("LD_NOGRAPH") == nullptr;
         cudaStream_t cs; CK(cudaStreamCreate(&cs));
@@ -214,13 +344,12 @@ branch = r'''    if (getenv("LDSPEC")) {
         while ((int)out.size() < genlen_s) {
             auto tp0 = std::chrono::steady_clock::now();
             int dv[8]; float marg[8];
-            CK(cudaMemcpy(C.anc_dev, &anchor, 4, cudaMemcpyHostToDevice));
-            CK(cudaMemcpy(C.a_dev, &ctx_len, 4, cudaMemcpyHostToDevice));
+            CK(cudaMemcpyAsync(C.anc_dev, &anchor, 4, cudaMemcpyHostToDevice, cs));
+            CK(cudaMemcpyAsync(C.a_dev, &ctx_len, 4, cudaMemcpyHostToDevice, cs));
             if (!g_ge_d) ld_draft(C, M.embed, cs);
             else CK(cudaGraphLaunch(g_ge_d, cs));
+            CK(cudaMemcpyAsync(dv, C.dev_tok, 32, cudaMemcpyDeviceToHost, cs));
             CK(cudaStreamSynchronize(cs));
-            CK(cudaMemcpy(dv, C.dev_tok, 32, cudaMemcpyDeviceToHost));
-            CK(cudaDeviceSynchronize());
             if (rounds == 0 && getenv("LDDUMP") && g_ldcap) {
                 FILE* f = fopen(getenv("LDDUMP"), "wb");
                 int hdr[4] = {ctx_len, anchor, P, 0}; fwrite(hdr, 4, 4, f);
@@ -245,27 +374,24 @@ branch = r'''    if (getenv("LDSPEC")) {
             auto tp1 = std::chrono::steady_clock::now();
             int vt[8]; vt[0] = anchor; for (int i = 1; i < VT; i++) vt[i] = dv[i];
             auto tp2 = tp1;
-            spec_save_state(M, ctx_len, 0);
-            CK(cudaDeviceSynchronize());
+            k_ld_save_all<<<dim3(32, NLAYERS), 256>>>(g_ld_savelay, ctx_len);
             auto tp3 = std::chrono::steady_clock::now();
-            CK(cudaMemcpy(seqs + ctx_len, vt, VT * 4, cudaMemcpyHostToDevice));
-            { int p0v = ctx_len; CK(cudaMemcpy(g_p0d, &p0v, 4, cudaMemcpyHostToDevice)); }
+            CK(cudaMemcpyAsync(seqs + ctx_len, vt, VT * 4, cudaMemcpyHostToDevice, cs));
+            CK(cudaMemcpyAsync(g_p0d, &ctx_len, 4, cudaMemcpyHostToDevice, cs));
             auto tp3b = tp3;
             if (!g_ge_v) {
                 pref_chunk(M, S, invf_full, invf_slide, seqs, g_p0d, VT, cs);
-                CK(cudaStreamSynchronize(cs));
-                tp3b = std::chrono::steady_clock::now();
                 if (getenv("LD_BF16HEAD")) g16(S.px, M.embed, vlog, VOCAB, HID, 0);
                 else mm16(M.head, S.px, vlog, VOCAB, HID, VT, cs);
                 k_argmax_rows<<<VT, 1024, 0, cs>>>(vlog, VOCAB, VT, varg);
-                CK(cudaStreamSynchronize(cs));
+                if (C.quant) ld_encode_dev(C, VT, cs);
             } else {
                 CK(cudaGraphLaunch(g_ge_v, cs));
-                CK(cudaStreamSynchronize(cs));
-                tp3b = tp3;
             }
+            int av[8];
+            CK(cudaMemcpyAsync(av, varg, VT * 4, cudaMemcpyDeviceToHost, cs));
+            CK(cudaStreamSynchronize(cs));
             auto tp4 = std::chrono::steady_clock::now();
-            int av[8]; CK(cudaMemcpy(av, varg, VT * 4, cudaMemcpyDeviceToHost));
             int n_acc = 0;
             while (n_acc < K && av[n_acc] == dv[n_acc + 1]) n_acc++;
             hist[n_acc]++;
@@ -281,8 +407,7 @@ branch = r'''    if (getenv("LDSPEC")) {
                 int corr = av[n_acc];
                 if ((int)out.size() < genlen_s) out.push_back(corr);
                 newlen = ctx_len + 1 + n_acc;
-                spec_restore_state(M, ctx_len, n_acc + 1, 0);
-                CK(cudaDeviceSynchronize());
+                k_ld_restore_all<<<dim3(32, NLAYERS), 256>>>(g_ld_savelay, ctx_len, n_acc + 1);
                 next_anchor = corr;
             } else {
                 int bonus = av[K];
@@ -292,8 +417,7 @@ branch = r'''    if (getenv("LDSPEC")) {
             }
             auto tp5b = std::chrono::steady_clock::now();
             auto tp6 = tp5b;
-            ld_encode(C, ctx_len, newlen - ctx_len, 0);
-            CK(cudaDeviceSynchronize());
+            if (!C.quant) { ld_encode(C, ctx_len, newlen - ctx_len, 0); CK(cudaDeviceSynchronize()); }
             auto tp7 = std::chrono::steady_clock::now();
             if (prof) { auto msx = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
                 t_draft += msx(tp0, tp1); t_save += msx(tp2, tp3); t_ver += msx(tp3, tp4); t_enc += msx(tp6, tp7);
@@ -308,6 +432,7 @@ branch = r'''    if (getenv("LDSPEC")) {
                 pref_chunk(M, S, invf_full, invf_slide, seqs, g_p0d, VT, cs);
                 mm16(M.head, S.px, vlog, VOCAB, HID, VT, cs);
                 k_argmax_rows<<<VT, 1024, 0, cs>>>(vlog, VOCAB, VT, varg);
+                if (C.quant) ld_encode_dev(C, VT, cs);
                 CK(cudaStreamEndCapture(cs, &g_gg_v));
                 CK(cudaGraphInstantiate(&g_ge_v, g_gg_v, 0));
                 CK(cudaStreamSynchronize(cs));

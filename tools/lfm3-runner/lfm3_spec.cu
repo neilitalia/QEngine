@@ -368,28 +368,35 @@ __global__ void k_feat_capb(const bf16* ph, int T, const int* p0d, int k, bf16* 
 // ---------------- batched prefill path (chunked: embed -> per-layer batched ops -> caches/state)
 __device__ __forceinline__ float silu_ex(float x) { return x / (1.f + __expf(-x)); }
 
-__global__ void k_embed_norm_batch(const bf16* table, const int* seqd, const int* p0d, const bf16* w, float eps,
-                                   bf16* hout, bf16* xout) {
+__global__ void k_embed_norm_batch(const bf16* __restrict__ table, const int* __restrict__ seqd,
+                                   const int* __restrict__ p0d, const bf16* __restrict__ w, float eps,
+                                   bf16* __restrict__ hout, bf16* __restrict__ xout) {
     __shared__ float ws[8];
     int t = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, i0 = tid * 8;
     int tok = seqd[*p0d + t];
     const bf16* row = table + (size_t)tok * HID + i0;
-    bf16* h = hout + (size_t)t * HID + i0;
+    uint4 v0 = *(const uint4*)row;                 // 8 bf16 = 16B vectorized row/weight loads
+    uint4 w0 = *(const uint4*)(w + i0);
+    const bf16* vb = (const bf16*)&v0;
+    const bf16* wb = (const bf16*)&w0;
     float hv[8];
     #pragma unroll
-    for (int j = 0; j < 8; j++) { bf16 v = row[j]; h[j] = v; hv[j] = b2f(v); }
+    for (int j = 0; j < 8; j++) hv[j] = b2f(vb[j]);
+    *(uint4*)(hout + (size_t)t * HID + i0) = v0;
     float s = 0;
     #pragma unroll
     for (int j = 0; j < 8; j++) s += hv[j] * hv[j];
     s = warp_sum(s);
     if (lane == 0) ws[warp] = s;
     __syncthreads();
-    float tot = 0; for (int q = 0; q < 8; q++) tot += ws[q];
-    float r = rsqrtf(tot / (float)HID + eps);
-    const bf16* ww = w + i0;
-    bf16* x = xout + (size_t)t * HID + i0;
+    float tot = 0;
     #pragma unroll
-    for (int j = 0; j < 8; j++) x[j] = f2b(hv[j] * r * b2f(ww[j]));
+    for (int q = 0; q < 8; q++) tot += ws[q];
+    float r = rsqrtf(tot / (float)HID + eps);
+    bf16 xo[8];
+    #pragma unroll
+    for (int j = 0; j < 8; j++) xo[j] = f2b(hv[j] * r * b2f(wb[j]));
+    *(uint4*)(xout + (size_t)t * HID + i0) = *(const uint4*)xo;
 }
 
 __global__ void k_conv_prefill(const float* pf, bf16* state, const bf16* w, int T, bf16* y) {
@@ -421,16 +428,26 @@ __global__ void k_conv_prefill(const float* pf, bf16* state, const bf16* w, int 
     for (int k = 0; k < 6; k++) st[k] = f2b(hist[k]);
 }
 
-__global__ void k_post_batch(bf16* hbuf, const float* fcbuf, const bf16* post_w, const bf16* next_w,
-                             float eps, bf16* xbuf) {
-    __shared__ float ws[16];
+// 512 threads x 4 elems (same reduction tree/order as v1 = bit-exact): restrict + vectorized
+// uint2 bf16 / float4 loads with all inputs prefetched before the first block reduction;
+// separate ws/ws2 arrays drop the extra barrier between reductions.
+__global__ void k_post_batch(bf16* __restrict__ hbuf, const float* __restrict__ fcbuf,
+                             const bf16* __restrict__ post_w, const bf16* __restrict__ next_w,
+                             float eps, bf16* __restrict__ xbuf) {
+    __shared__ float ws[16], ws2[16];
     int t = blockIdx.x;
     int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     int i0 = tid * 4;
-    bf16* h = hbuf + (size_t)t * HID;
-    const float* fc = fcbuf + (size_t)t * HID;
-    bf16* x = xbuf + (size_t)t * HID;
-    float4 a = *(const float4*)(fc + i0);
+    bf16* h = hbuf + (size_t)t * HID + i0;
+    const float* fc = fcbuf + (size_t)t * HID + i0;
+    bf16* x = xbuf + (size_t)t * HID + i0;
+    float4 a = *(const float4*)fc;
+    uint2 hv0 = *(const uint2*)h;
+    uint2 pw0 = *(const uint2*)(post_w + i0);
+    uint2 nw0 = *(const uint2*)(next_w + i0);
+    const bf16* hvb = (const bf16*)&hv0;
+    const bf16* pwb = (const bf16*)&pw0;
+    const bf16* nwb = (const bf16*)&nw0;
     float fv[4] = {a.x, a.y, a.z, a.w};
     float s = 0;
     #pragma unroll
@@ -442,31 +459,28 @@ __global__ void k_post_batch(bf16* hbuf, const float* fcbuf, const bf16* post_w,
     #pragma unroll
     for (int q = 0; q < 16; q++) tot += ws[q];
     float r1 = rsqrtf(tot / (float)HID + eps);
-    const bf16* pw = post_w + i0;
-    bf16* hh = h + i0;
-    float hn[4];
+    bf16 hnew[4]; float hn[4];
     #pragma unroll
     for (int j = 0; j < 4; j++) {
-        bf16 ti = f2b(fv[j] * r1 * b2f(pw[j]));
-        bf16 hv = f2b(b2f(hh[j]) + b2f(ti));
-        hh[j] = hv;
-        hn[j] = b2f(hv);
+        bf16 ti = f2b(fv[j] * r1 * b2f(pwb[j]));
+        bf16 hv = f2b(b2f(hvb[j]) + b2f(ti));
+        hnew[j] = hv; hn[j] = b2f(hv);
     }
-    __syncthreads();
+    *(uint2*)h = *(const uint2*)hnew;
     s = 0;
     #pragma unroll
     for (int j = 0; j < 4; j++) s += hn[j] * hn[j];
     s = warp_sum(s);
-    if (lane == 0) ws[warp] = s;
+    if (lane == 0) ws2[warp] = s;
     __syncthreads();
     tot = 0;
     #pragma unroll
-    for (int q = 0; q < 16; q++) tot += ws[q];
+    for (int q = 0; q < 16; q++) tot += ws2[q];
     float r2 = rsqrtf(tot / (float)HID + eps);
-    const bf16* nw = next_w + i0;
-    bf16* xo = x + i0;
+    bf16 xo[4];
     #pragma unroll
-    for (int j = 0; j < 4; j++) xo[j] = f2b(hn[j] * r2 * b2f(nw[j]));
+    for (int j = 0; j < 4; j++) xo[j] = f2b(hn[j] * r2 * b2f(nwb[j]));
+    *(uint2*)x = *(const uint2*)xo;
 }
 
 __global__ void k_glu_batch(const float* gu, bf16* act, int T) {
@@ -558,17 +572,17 @@ __global__ void k_attn_mma(const bf16* qbuf, const float* fbase, int kind, const
     int kvh = h / 4;
     int jmin = 0, jmax = p_last;
     if (kind == 2) { jmin = p_first - (SWA - 1); if (jmin < 0) jmin = 0; }
-    __shared__ __align__(4) bf16 qs[16 * 128];
-    __shared__ __align__(4) bf16 kt[64 * 128];
-    __shared__ __align__(4) bf16 vt[64 * 128];
-    __shared__ __align__(4) bf16 pmat[16 * 64];
-    __shared__ float sc[16 * 64];
+    __shared__ __align__(16) bf16 qs[16 * 136];
+    __shared__ __align__(16) bf16 kt[64 * 136];
+    __shared__ __align__(16) bf16 vt[64 * 136];
+    __shared__ __align__(16) bf16 pmat[16 * 72];
+    __shared__ float sc[16 * 68];
     __shared__ float sh_m[16], sh_l[16], sh_fac[16];
     __shared__ int sh_pos[16], sh_first[16];
     for (int i = tid; i < 16 * 128; i += 256) {
         int rr = i >> 7, dd = i & 127;
         int tt = q0 + rr; if (tt >= T) tt = T - 1;
-        qs[i] = qbuf[(size_t)tt * NHEADS * HD + h * HD + dd];
+        qs[rr * 136 + dd] = qbuf[(size_t)tt * NHEADS * HD + h * HD + dd];
     }
     if (tid < 16) {
         int tt = q0 + tid; if (tt >= T) tt = T - 1;
@@ -583,39 +597,101 @@ __global__ void k_attn_mma(const bf16* qbuf, const float* fbase, int kind, const
     int nkeys = jmax - jmin + 1;
     for (int base = 0; base < nkeys; base += 64) {
         int cnt = nkeys - base; if (cnt > 64) cnt = 64;
-        for (int dd = warp; dd < 128; dd += 8) {
-            for (int jj = lane; jj < 64; jj += 32) {
-                bf16 v = f2b(0.f);
-                if (jj < cnt) {
-                    int j = jmin + base + jj;
-                    int sl = (kind == 2) ? (j & (S - 1)) : j;
-                    v = kcT[((size_t)kvh * HD + dd) * S + sl];
+        {
+            // K tile load: warp w owns dims 16w..16w+15; lane l -> dim=16w+(l>>1), sg bit=l&1.
+            // uint4 slot loads (8 keys) for coalescing + conflict-free padded kt stride 136.
+            int dim = (warp * 16) + (lane >> 1);
+            int sg0 = lane & 1;
+            int ngroups = (cnt + 7) >> 3;
+            const bf16* kbase = kcT + ((size_t)kvh * HD + dim) * S;
+            uint4 uu[4];
+            int sgs[4];
+            #pragma unroll
+            for (int it = 0; it < 4; it++) {
+                int sg = sg0 + 2 * it;
+                sgs[it] = sg;
+                uu[it] = make_uint4(0, 0, 0, 0);
+                if (sg < ngroups) {
+                    int k0 = sg * 8;
+                    int j0 = jmin + base + k0;
+                    int sl0 = (kind == 2) ? (j0 & (S - 1)) : j0;
+                    if (sl0 + 7 < S) {
+                        int off = sl0 & 7;
+                        if (off == 0) {
+                            uu[it] = *(const uint4*)(kbase + sl0);
+                        } else {
+                            // kcT row [dim][slot] is 16B-aligned only at slot%8==0; assemble the
+                            // 8-slot window from two aligned uint4 loads (funnel shift across bf16).
+                            int a = sl0 - off;
+                            const uint32_t* p = (const uint32_t*)(kbase + a);
+                            uint4 A = *(const uint4*)p;
+                            uint4 B = *(const uint4*)(p + 4);
+                            uint32_t x[8] = {A.x, A.y, A.z, A.w, B.x, B.y, B.z, B.w};
+                            int m = off >> 1;
+                            if (off & 1) {
+                                uu[it] = make_uint4(
+                                    (x[m] >> 16) | (x[m + 1] << 16),
+                                    (x[m + 1] >> 16) | (x[m + 2] << 16),
+                                    (x[m + 2] >> 16) | (x[m + 3] << 16),
+                                    (x[m + 3] >> 16) | (x[m + 4] << 16));
+                            } else {
+                                uu[it] = make_uint4(x[m], x[m + 1], x[m + 2], x[m + 3]);
+                            }
+                        }
+                    } else {
+                        bf16 tmp[8];
+                        #pragma unroll
+                        for (int u = 0; u < 8; u++) {
+                            int j = jmin + base + k0 + u;
+                            int sl = (kind == 2) ? (j & (S - 1)) : (j < S ? j : S - 1);
+                            tmp[u] = kbase[sl];
+                        }
+                        uu[it] = *(const uint4*)tmp;
+                    }
                 }
-                kt[jj * 128 + dd] = v;
+            }
+            #pragma unroll
+            for (int it = 0; it < 4; it++) {
+                if (sgs[it] < ngroups) {
+                    int k0 = sgs[it] * 8;
+                    bf16 tmp[8];
+                    *(uint4*)tmp = uu[it];
+                    #pragma unroll
+                    for (int u = 0; u < 8; u++) kt[(k0 + u) * 136 + dim] = tmp[u];
+                }
             }
         }
-        for (int i = tid; i < 64 * 128; i += 256) {
-            int jj = i >> 7, dd = i & 127;
-            bf16 v = f2b(0.f);
-            if (jj < cnt) {
-                int j = jmin + base + jj;
-                int sl = (kind == 2) ? (j & (S - 1)) : j;
-                v = vc[sl * (NKV * HD) + kvh * HD + dd];
+        {
+            // V tile load: 4 uint4 per thread prefetched in parallel; zero-fill invalid key rows.
+            uint4 zero = make_uint4(0, 0, 0, 0);
+            int ch = tid & 15, dim = ch * 8;
+            int row0 = tid >> 4;
+            uint4 vv[4];
+            #pragma unroll
+            for (int j = 0; j < 4; j++) {
+                int row = row0 + j * 16;
+                vv[j] = zero;
+                if (row < cnt) {
+                    int jj = jmin + base + row;
+                    int sl = (kind == 2) ? (jj & (S - 1)) : jj;
+                    vv[j] = *(const uint4*)(vc + (size_t)sl * (NKV * HD) + kvh * HD + dim);
+                }
             }
-            vt[i] = v;
+            #pragma unroll
+            for (int j = 0; j < 4; j++) *(uint4*)(vt + (row0 + j * 16) * 136 + dim) = vv[j];
         }
         __syncthreads();
         {
             float sacc[4] = {0, 0, 0, 0};
             int key0 = warp * 8 + g;
-            const bf16* krow = kt + key0 * 128;
+            const bf16* krow = kt + key0 * 136;
             for (int kk = 0; kk < 8; kk++) {
                 uint32_t a[4];
                 int koff = kk * 16 + 2 * t;
-                a[0] = *(const uint32_t*)(qs + g * 128 + koff);
-                a[1] = *(const uint32_t*)(qs + (g + 8) * 128 + koff);
-                a[2] = *(const uint32_t*)(qs + g * 128 + koff + 8);
-                a[3] = *(const uint32_t*)(qs + (g + 8) * 128 + koff + 8);
+                a[0] = *(const uint32_t*)(qs + g * 136 + koff);
+                a[1] = *(const uint32_t*)(qs + (g + 8) * 136 + koff);
+                a[2] = *(const uint32_t*)(qs + g * 136 + koff + 8);
+                a[3] = *(const uint32_t*)(qs + (g + 8) * 136 + koff + 8);
                 uint32_t b0 = *(const uint32_t*)(krow + kk * 16 + 2 * t);
                 uint32_t b1 = *(const uint32_t*)(krow + kk * 16 + 8 + 2 * t);
                 mma_bf16_f(sacc, a, b0, b1);
@@ -628,15 +704,18 @@ __global__ void k_attn_mma(const bf16* qbuf, const float* fbase, int kind, const
             if (j1 < sh_first[g] || j1 > sh_pos[g]) v1 = -1e30f;
             if (j0 < sh_first[g + 8] || j0 > sh_pos[g + 8]) v2 = -1e30f;
             if (j1 < sh_first[g + 8] || j1 > sh_pos[g + 8]) v3 = -1e30f;
-            sc[g * 64 + kcol] = v0;
-            sc[g * 64 + kcol + 1] = v1;
-            sc[(g + 8) * 64 + kcol] = v2;
-            sc[(g + 8) * 64 + kcol + 1] = v3;
+            sc[g * 68 + kcol] = v0;
+            sc[g * 68 + kcol + 1] = v1;
+            sc[(g + 8) * 68 + kcol] = v2;
+            sc[(g + 8) * 68 + kcol + 1] = v3;
         }
         __syncthreads();
         for (int qq = 0; qq < 2; qq++) {
-            int rr = warp * 2 + qq;
-            float v0 = sc[rr * 64 + lane], v1 = sc[rr * 64 + lane + 32];
+            // T<=8: only rows 0..T-1 exist; assign one row per warp (fewer expf/serial rows).
+            int rr = (T <= 8) ? (qq == 0 ? warp : 16) : (warp * 2 + qq);
+            if (T <= 8) { if (qq == 1 || warp >= T) break; }
+            if (rr >= T) continue;
+            float v0 = sc[rr * 68 + lane], v1 = sc[rr * 68 + lane + 32];
             float tm = warp_maxf(fmaxf(v0, v1));
             tm = __shfl_sync(0xffffffffu, tm, 0);
             float m_old = sh_m[rr];
@@ -646,10 +725,10 @@ __global__ void k_attn_mma(const bf16* qbuf, const float* fbase, int kind, const
             float e1 = (v1 > -1e29f) ? expf(v1 - nm) : 0.f;
             float ts = warp_sum(e0 + e1);
             ts = __shfl_sync(0xffffffffu, ts, 0);
-            sc[rr * 64 + lane] = e0;
-            sc[rr * 64 + lane + 32] = e1;
-            pmat[rr * 64 + lane] = f2b(e0);
-            pmat[rr * 64 + lane + 32] = f2b(e1);
+            sc[rr * 68 + lane] = e0;
+            sc[rr * 68 + lane + 32] = e1;
+            pmat[rr * 72 + lane] = f2b(e0);
+            pmat[rr * 72 + lane + 32] = f2b(e1);
             if (lane == 0) { sh_m[rr] = nm; sh_l[rr] = sh_l[rr] * fac + ts; sh_fac[rr] = fac; }
         }
         __syncthreads();
@@ -661,15 +740,15 @@ __global__ void k_attn_mma(const bf16* qbuf, const float* fbase, int kind, const
         for (int kk = 0; kk < 4; kk++) {
             uint32_t a[4];
             int koff = kk * 16 + 2 * t;
-            a[0] = *(const uint32_t*)(pmat + g * 64 + koff);
-            a[1] = *(const uint32_t*)(pmat + (g + 8) * 64 + koff);
-            a[2] = *(const uint32_t*)(pmat + g * 64 + koff + 8);
-            a[3] = *(const uint32_t*)(pmat + (g + 8) * 64 + koff + 8);
+            a[0] = *(const uint32_t*)(pmat + g * 72 + koff);
+            a[1] = *(const uint32_t*)(pmat + (g + 8) * 72 + koff);
+            a[2] = *(const uint32_t*)(pmat + g * 72 + koff + 8);
+            a[3] = *(const uint32_t*)(pmat + (g + 8) * 72 + koff + 8);
             int k0 = kk * 16 + 2 * t;
-            const bf16* v0p = vt + (k0) * 128;
-            const bf16* v1p = vt + (k0 + 1) * 128;
-            const bf16* v2p = vt + (k0 + 8) * 128;
-            const bf16* v3p = vt + (k0 + 9) * 128;
+            const bf16* v0p = vt + (k0) * 136;
+            const bf16* v1p = vt + (k0 + 1) * 136;
+            const bf16* v2p = vt + (k0 + 8) * 136;
+            const bf16* v3p = vt + (k0 + 9) * 136;
             uint32_t b0A = (uint32_t)__bfloat16_as_ushort(v0p[dA]) | ((uint32_t)__bfloat16_as_ushort(v1p[dA]) << 16);
             uint32_t b1A = (uint32_t)__bfloat16_as_ushort(v2p[dA]) | ((uint32_t)__bfloat16_as_ushort(v3p[dA]) << 16);
             uint32_t b0B = (uint32_t)__bfloat16_as_ushort(v0p[dB]) | ((uint32_t)__bfloat16_as_ushort(v1p[dB]) << 16);

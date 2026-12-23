@@ -1,3 +1,5 @@
+# 2026-12-22 mixed-physical groups: 1=head 2=w2 4=attn(qkvg+o) 8=conv(in+out) 16=qkvg-only 32=o-only; read from model dir groups.txt or MIX_GROUPS env (default 15 with mix.json)
+
 src = open('/home/neil/share/lfm3-runner/lfm3_ld.cu').read()
 def rep(old, new, cnt=1):
     global src
@@ -62,25 +64,26 @@ static W4 load_w4(SafeTensors& st, const std::string& nm) {''')
 
 rep('''struct Model {
     std::vector<Layer> L;''', '''static int g_mix = 0;
+static int g_groups = 0;  // bit0=head, bit1=w2, bit2=attn, bit3=conv, bit4=qkvg-only, bit5=o-only
 struct Model {
     std::vector<Layer> L;''')
 
-rep('''    M.head = load_w4(st, "lm_head");''', '''    M.head = g_mix ? load_w8(st, "lm_head") : load_w4(st, "lm_head");''')
-rep('''        l.w2 = load_w4(st, b + "feed_forward.w2");''', '''        l.w2 = g_mix ? load_w8(st, b + "feed_forward.w2") : load_w4(st, b + "feed_forward.w2");''')
+rep('''    M.head = load_w4(st, "lm_head");''', '''    M.head = (g_groups & 1) ? load_w8(st, "lm_head") : load_w4(st, "lm_head");''')
+rep('''        l.w2 = load_w4(st, b + "feed_forward.w2");''', '''        l.w2 = (g_groups & 2) ? load_w8(st, b + "feed_forward.w2") : load_w4(st, b + "feed_forward.w2");''')
 rep('''            l.in_proj = load_w4(st, b + "conv.in_proj");
-            l.out_proj = load_w4(st, b + "conv.out_proj");''', '''            l.in_proj = g_mix ? load_w8(st, b + "conv.in_proj") : load_w4(st, b + "conv.in_proj");
-            l.out_proj = g_mix ? load_w8(st, b + "conv.out_proj") : load_w4(st, b + "conv.out_proj");''')
+            l.out_proj = load_w4(st, b + "conv.out_proj");''', '''            l.in_proj = (g_groups & 8) ? load_w8(st, b + "conv.in_proj") : load_w4(st, b + "conv.in_proj");
+            l.out_proj = (g_groups & 8) ? load_w8(st, b + "conv.out_proj") : load_w4(st, b + "conv.out_proj");''')
 rep('''            l.qkvg = load_w4_concat(st, {b + "self_attn.q_proj", b + "self_attn.k_proj",
                                          b + "self_attn.v_proj", b + "self_attn.gate_proj"});
-            l.op = load_w4(st, b + "self_attn.o_proj");''', '''            if (g_mix) {
+            l.op = load_w4(st, b + "self_attn.o_proj");''', '''            if ((g_groups & 4) || (g_groups & 16)) {
                 l.qkvg = load_w8_concat(st, {b + "self_attn.q_proj", b + "self_attn.k_proj",
                                              b + "self_attn.v_proj", b + "self_attn.gate_proj"});
-                l.op = load_w8(st, b + "self_attn.o_proj");
             } else {
                 l.qkvg = load_w4_concat(st, {b + "self_attn.q_proj", b + "self_attn.k_proj",
                                              b + "self_attn.v_proj", b + "self_attn.gate_proj"});
-                l.op = load_w4(st, b + "self_attn.o_proj");
-            }''')
+            }
+            if ((g_groups & 4) || (g_groups & 32)) l.op = load_w8(st, b + "self_attn.o_proj");
+            else l.op = load_w4(st, b + "self_attn.o_proj");''')
 
 rep('''static inline void gemv_call(const W4& w, const void* x, float* y, int n, int k, cudaStream_t st) {
     if (g_use_own)''', '''static inline void gemv_call(const W4& w, const void* x, float* y, int n, int k, cudaStream_t st) {
@@ -98,7 +101,10 @@ rep('''static inline void mm16(const W4& w, const void* x, float* y, int n, int 
 
 rep('''    std::string dir = argv[1]; load_lib(argv[2]);''',
     '''    std::string dir = argv[1]; load_lib(argv[2]);
-    { std::string mp = dir + "/mix.json"; FILE* mf = fopen(mp.c_str(), "rb"); if (mf) { g_mix = 1; fclose(mf); } }''')
+    { std::string mp = dir + "/mix.json"; FILE* mf = fopen(mp.c_str(), "rb"); if (mf) { g_mix = 1; g_groups = 15; fclose(mf); } }
+    { std::string gp = dir + "/groups.txt"; FILE* gf = fopen(gp.c_str(), "rb"); if (gf) { int v = 0; if (fscanf(gf, "%d", &v) == 1) g_groups = v; fclose(gf); } }
+    if (const char* mg = getenv("MIX_GROUPS")) g_groups = (int)strtol(mg, nullptr, 0);
+    fprintf(stderr, "[mix] groups=%d%c", g_groups, 10);''')
 
 open('/home/neil/share/lfm3-runner/lfm3_mix.cu', 'w').write(src)
 print('lfm3_mix.cu written', len(src))
