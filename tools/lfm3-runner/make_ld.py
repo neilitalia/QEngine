@@ -1,5 +1,3 @@
-# 2026-12-22 r2 merge: gemv2 PACKX/custom kernels (GV2=15 default) + draft2 lane + adaptive verify depth (no LDK => adaptive K in {4,5,6}; LDK=n forces fixed; LDADAPT=0/1; LDKMIN/LDKMAX)
-
 import sys
 src = open('/home/neil/share/lfm3-runner/lfm3_spec.cu').read()
 ld_extra = '''

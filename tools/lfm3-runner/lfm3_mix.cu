@@ -1566,7 +1566,7 @@ static inline void mm16(const W4& w, const void* x, float* y, int n, int k, int 
         k_w4v<4, 4, 6, false><<<VOCAB / 16, 128, 0, st>>>((const uint4*)w.dq, (const bf16*)w.ds, (const bf16*)x, k, y, n, T, nullptr);
         return;
     }
-    if (g_gemv16) g_gemv_s(w.dq, w.ds, n, k, x, y, T, (void*)st);
+    if (g_gemv16 && T <= 16) g_gemv_s(w.dq, w.ds, n, k, x, y, T, (void*)st);
     else g_gemm_s(w.dq, w.ds, n, k, x, y, T, (void*)st);
 }
 static int g_pprof = 0, g_pn = 0;

@@ -102,7 +102,7 @@ rep('''static inline void mm16(const W4& w, const void* x, float* y, int n, int 
         k_w4v<4, 4, 6, false><<<VOCAB / 16, 128, 0, st>>>((const uint4*)w.dq, (const bf16*)w.ds, (const bf16*)x, k, y, n, T, nullptr);
         return;
     }
-    if (g_gemv16)''')
+    if (g_gemv16 && T <= 16)''')  # gemv_w4 caps 64 rows; prefill chunks >16 use gemm
 
 rep('''    std::string dir = argv[1]; load_lib(argv[2]);''',
     '''    std::string dir = argv[1]; load_lib(argv[2]);
