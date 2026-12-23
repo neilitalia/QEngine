@@ -837,6 +837,204 @@ __global__ void __launch_bounds__(256, 1) k_ld_attn2_ref(const float* fqkv, cons
     }
 }
 
+__device__ __forceinline__ float ld_qk_p4b(const float* qp, const bf16* kp, int g) {
+    float4 q4 = *reinterpret_cast<const float4*>(qp + 4 * g);
+    uint2 kw = *reinterpret_cast<const uint2*>(kp + 4 * g);
+    float2 k0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kw.x));
+    float2 k1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kw.y));
+    float s = 0.f;
+    s = fmaf(q4.x, k0.x, s); s = fmaf(q4.y, k0.y, s);
+    s = fmaf(q4.z, k1.x, s); s = fmaf(q4.w, k1.y, s);
+    return s;
+}
+// bf16-shared variant of k_ld_attn2s: same arithmetic/order (bitwise identical), half shared traffic,
+// no bf16->float conversion in staging, register prefetch of next 32-key tile.
+template <int RPB, int NW = RPB>
+__global__ void __launch_bounds__(NW * 32, 1) k_ld_attn2sb(const float* fqkv, const bf16* qn, const bf16* kn, const float* invf, const int* ad,
+                           const bf16* kring_l, const bf16* vring_l, int T, bf16* out) {
+    constexpr int RB = 8 / RPB;
+    int h = blockIdx.x / RB;
+    int r0 = (blockIdx.x % RB) * RPB;
+    int kvh = h / 4;
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    int a = *ad;
+    int nctx = (a < LD_WIN) ? a : LD_WIN;
+    int wstart = a - nctx;
+    int nkeys = nctx + T;
+    __shared__ __align__(16) float qf[RPB][128];
+    __shared__ __align__(16) bf16 kbs[8][128];
+    __shared__ __align__(16) bf16 vbs[8][128];
+    __shared__ __align__(16) bf16 ktf[32 * 132];
+    __shared__ __align__(16) bf16 vtf[32 * 132];
+    __shared__ float sc[RPB][32];
+    __shared__ float sh_m[RPB], sh_l[RPB];
+    constexpr int SW = (NW < 8) ? NW : 8;
+    int qstart = (NW > 8) ? (warp - 8) : warp;
+    if (qstart >= 0) for (int r = qstart; r < RPB; r += NW) {
+        int gr = r0 + r, ln = lane;
+        {
+            const float* src = fqkv + (size_t)gr * 3072 + h * 128;
+            float v0 = src[ln], v1 = src[ln + 32], v2 = src[ln + 64], v3 = src[ln + 96];
+            float s0 = warp_sum(v0 * v0), s1 = warp_sum(v1 * v1), s2 = warp_sum(v2 * v2), s3 = warp_sum(v3 * v3);
+            s0 = __shfl_sync(0xffffffffu, s0, 0); s1 = __shfl_sync(0xffffffffu, s1, 0);
+            s2 = __shfl_sync(0xffffffffu, s2, 0); s3 = __shfl_sync(0xffffffffu, s3, 0);
+            float rn = rsqrtf((s0 + s1 + s2 + s3) / 128.f + 1e-5f);
+            float a0 = v0 * rn * b2f(qn[ln]), a1 = v2 * rn * b2f(qn[ln + 64]);
+            float ang = (float)(a + gr) * invf[ln];
+            float c = __cosf(ang), sn = __sinf(ang);
+            qf[r][ln] = b2f(f2b(a0 * c - a1 * sn));
+            qf[r][ln + 64] = b2f(f2b(a1 * c + a0 * sn));
+            float b0 = v1 * rn * b2f(qn[ln + 32]), b1 = v3 * rn * b2f(qn[ln + 96]);
+            float ang2 = (float)(a + gr) * invf[ln + 32];
+            float c2 = __cosf(ang2), s2n = __sinf(ang2);
+            qf[r][ln + 32] = b2f(f2b(b0 * c2 - b1 * s2n));
+            qf[r][ln + 96] = b2f(f2b(b1 * c2 + b0 * s2n));
+        }
+    }
+    for (int gr = warp; gr < 8; gr += NW) {
+        int ln = lane;
+        {
+            const float* src = fqkv + (size_t)gr * 3072 + 2048 + kvh * 128;
+            float v0 = src[ln], v1 = src[ln + 32], v2 = src[ln + 64], v3 = src[ln + 96];
+            float s0 = warp_sum(v0 * v0), s1 = warp_sum(v1 * v1), s2 = warp_sum(v2 * v2), s3 = warp_sum(v3 * v3);
+            s0 = __shfl_sync(0xffffffffu, s0, 0); s1 = __shfl_sync(0xffffffffu, s1, 0);
+            s2 = __shfl_sync(0xffffffffu, s2, 0); s3 = __shfl_sync(0xffffffffu, s3, 0);
+            float rn = rsqrtf((s0 + s1 + s2 + s3) / 128.f + 1e-5f);
+            float a0 = v0 * rn * b2f(kn[ln]), a1 = v2 * rn * b2f(kn[ln + 64]);
+            float ang = (float)(a + gr) * invf[ln];
+            float c = __cosf(ang), sn = __sinf(ang);
+            kbs[gr][ln] = f2b(a0 * c - a1 * sn);
+            kbs[gr][ln + 64] = f2b(a1 * c + a0 * sn);
+            float b0 = v1 * rn * b2f(kn[ln + 32]), b1 = v3 * rn * b2f(kn[ln + 96]);
+            float ang2 = (float)(a + gr) * invf[ln + 32];
+            float c2 = __cosf(ang2), s2n = __sinf(ang2);
+            kbs[gr][ln + 32] = f2b(b0 * c2 - b1 * s2n);
+            kbs[gr][ln + 96] = f2b(b1 * c2 + b0 * s2n);
+        }
+        {
+            const float* src = fqkv + (size_t)gr * 3072 + 2560 + kvh * 128;
+            vbs[gr][ln] = f2b(src[ln]); vbs[gr][ln + 32] = f2b(src[ln + 32]);
+            vbs[gr][ln + 64] = f2b(src[ln + 64]); vbs[gr][ln + 96] = f2b(src[ln + 96]);
+        }
+    }
+    if (tid < RPB) { sh_m[tid] = -1e30f; sh_l[tid] = 0.0f; }
+    __syncthreads();
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    const int kg = lane >> 3, dc = lane & 7;
+    const int swj = warp * (32 / SW) + kg;
+    const bool loader = (warp < SW);
+    uint4 pk0, pk1, pv0, pv1;
+    #define LD_STAGE(BASE) do { \
+        int _b = (BASE); \
+        int jj = swj; \
+        if (loader && jj < 32) { \
+            int j = _b + jj; \
+            const bf16* kp; const bf16* vp; \
+            if (j < nctx) { \
+                int slot = (wstart + j) & (LD_WIN - 1); \
+                kp = kring_l + (size_t)slot * 512 + kvh * 128; \
+                vp = vring_l + (size_t)slot * 512 + kvh * 128; \
+            } else { \
+                int r = j - nctx; \
+                kp = kbs[r]; vp = vbs[r]; \
+            } \
+            pk0 = *reinterpret_cast<const uint4*>(kp + dc * 8); \
+            pk1 = *reinterpret_cast<const uint4*>(kp + 64 + dc * 8); \
+            pv0 = *reinterpret_cast<const uint4*>(vp + dc * 8); \
+            pv1 = *reinterpret_cast<const uint4*>(vp + 64 + dc * 8); \
+        } \
+    } while (0)
+    #define ST_STAGE(BASE, CNT) do { \
+        int _b = (BASE), _cnt = (CNT); \
+        int jj = swj; \
+        if (loader && jj < _cnt) { \
+            uint2* kd0 = reinterpret_cast<uint2*>(ktf + jj * 132 + dc * 8); \
+            kd0[0] = make_uint2(pk0.x, pk0.y); kd0[1] = make_uint2(pk0.z, pk0.w); \
+            uint2* kd1 = reinterpret_cast<uint2*>(ktf + jj * 132 + 64 + dc * 8); \
+            kd1[0] = make_uint2(pk1.x, pk1.y); kd1[1] = make_uint2(pk1.z, pk1.w); \
+            uint2* vd0 = reinterpret_cast<uint2*>(vtf + jj * 132 + dc * 8); \
+            vd0[0] = make_uint2(pv0.x, pv0.y); vd0[1] = make_uint2(pv0.z, pv0.w); \
+            uint2* vd1 = reinterpret_cast<uint2*>(vtf + jj * 132 + 64 + dc * 8); \
+            vd1[0] = make_uint2(pv1.x, pv1.y); vd1[1] = make_uint2(pv1.z, pv1.w); \
+        } \
+    } while (0)
+    if (nkeys > 0) {
+        int c0 = nkeys; if (c0 > 32) c0 = 32;
+        LD_STAGE(0); ST_STAGE(0, c0);
+        __syncthreads();
+    }
+    for (int base = 0; base < nkeys; base += 32) {
+        int cnt = nkeys - base; if (cnt > 32) cnt = 32;
+        int next = base + 32;
+        if (next < nkeys) {
+            int cn = nkeys - next; if (cn > 32) cn = 32;
+            LD_STAGE(next);
+        }
+        if (warp < RPB) {
+            float score = -1e30f;
+            if (lane < cnt) {
+                const float* qp = qf[warp];
+                const bf16* kp = ktf + lane * 132;
+                #define LD_B(l) ( (ld_qk_p4b(qp, kp, (l)) + ld_qk_p4b(qp, kp, (l) + 16)) + (ld_qk_p4b(qp, kp, (l) + 8) + ld_qk_p4b(qp, kp, (l) + 24)) )
+                float c0 = LD_B(0) + LD_B(4), c1 = LD_B(1) + LD_B(5), c2 = LD_B(2) + LD_B(6), c3 = LD_B(3) + LD_B(7);
+                #undef LD_B
+                score = (((c0 + c2) + (c1 + c3))) * 0.08838834764831845f;
+            }
+            float tm = (lane < cnt) ? score : -1e30f;
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) tm = fmaxf(tm, __shfl_down_sync(0xffffffffu, tm, o));
+            tm = __shfl_sync(0xffffffffu, tm, 0);
+            float m_old = sh_m[warp];
+            float nm = fmaxf(m_old, tm);
+            float fac = (nm == m_old) ? 1.0f : expf(m_old - nm);
+            float e = (lane < cnt) ? expf(score - nm) : 0.f;
+            float ts = e;
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) ts += __shfl_down_sync(0xffffffffu, ts, o);
+            ts = __shfl_sync(0xffffffffu, ts, 0);
+            if (lane < cnt) sc[warp][lane] = e;
+            if (lane == 0) { sh_m[warp] = nm; sh_l[warp] = sh_l[warp] * fac + ts; }
+            #pragma unroll
+            for (int k = 0; k < 4; k++) acc[k] *= fac;
+            if (cnt == 32) {
+                #pragma unroll
+                for (int jj = 0; jj < 32; jj++) {
+                    float w = sc[warp][jj];
+                    uint2 vw = *reinterpret_cast<const uint2*>(vtf + jj * 132 + 4 * lane);
+                    float2 va = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vw.x));
+                    float2 vb = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vw.y));
+                    acc[0] = fmaf(w, va.x, acc[0]); acc[1] = fmaf(w, va.y, acc[1]);
+                    acc[2] = fmaf(w, vb.x, acc[2]); acc[3] = fmaf(w, vb.y, acc[3]);
+                }
+            } else {
+                for (int jj = 0; jj < cnt; jj++) {
+                    float w = sc[warp][jj];
+                    uint2 vw = *reinterpret_cast<const uint2*>(vtf + jj * 132 + 4 * lane);
+                    float2 va = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vw.x));
+                    float2 vb = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vw.y));
+                    acc[0] = fmaf(w, va.x, acc[0]); acc[1] = fmaf(w, va.y, acc[1]);
+                    acc[2] = fmaf(w, vb.x, acc[2]); acc[3] = fmaf(w, vb.y, acc[3]);
+                }
+            }
+        }
+        __syncthreads();
+        if (next < nkeys) {
+            int cn = nkeys - next; if (cn > 32) cn = 32;
+            ST_STAGE(next, cn);
+            __syncthreads();
+        }
+    }
+    #undef LD_STAGE
+    #undef ST_STAGE
+    __syncthreads();
+    if (warp < RPB) {
+        float inv = 1.0f / sh_l[warp];
+        bf16* op = out + (size_t)(r0 + warp) * LD_D + h * 128;
+        #pragma unroll
+        for (int k = 0; k < 4; k++) op[4 * lane + k] = f2b(acc[k] * inv);
+    }
+}
+
 // Round-2 split-row attention: RPB query rows per block (NWARPS=RPB warps, one warp per row),
 // exact same per-row score/softmax/value arithmetic and order as k_ld_attn2_ref. Grid = 16*(8/RPB):
 // spreads the 16 heads over more SMs (32 blocks for RPB=4, 64 for RPB=2) at the cost of duplicating the
@@ -1159,6 +1357,7 @@ static int g_pt_wo = 1, g_pt_wqkv = 1, g_pt_wqkv_mb = 8, g_pt_down = 1, g_pt_int
 static int g_use_int = 1;
 static int g_down_d = 0;
 static int g_arpb = 4, g_anw = 8;
+static int g_ldoldattn = -1;
 static int g_head_lr = 0, g_ilr = 2, g_use_arg = 0;
 static int g_ablate = 0;
 
@@ -1274,7 +1473,11 @@ static inline void ld_run_attn(LdCtx& C, LdLayer& L, int l, cudaStream_t st) {
     else if (g_arpb == 4) {
         if (g_anw == 4) k_ld_attn2s<4,4><<<32, 128, 0, st>>>(C.f_qkv, L.qnorm, L.knorm, g_ld_invf, C.a_dev, kr, vr, 8, C.ob);
         else if (g_anw == 16) k_ld_attn2s<4,16><<<32, 512, 0, st>>>(C.f_qkv, L.qnorm, L.knorm, g_ld_invf, C.a_dev, kr, vr, 8, C.ob);
-        else k_ld_attn2s<4,8><<<32, 256, 0, st>>>(C.f_qkv, L.qnorm, L.knorm, g_ld_invf, C.a_dev, kr, vr, 8, C.ob);
+        else {
+            if (g_ldoldattn < 0) g_ldoldattn = getenv("LDOLDATTN") ? 1 : 0;
+            if (g_ldoldattn) k_ld_attn2s<4,8><<<32, 256, 0, st>>>(C.f_qkv, L.qnorm, L.knorm, g_ld_invf, C.a_dev, kr, vr, 8, C.ob);
+            else k_ld_attn2sb<4,8><<<32, 256, 0, st>>>(C.f_qkv, L.qnorm, L.knorm, g_ld_invf, C.a_dev, kr, vr, 8, C.ob);
+        }
     } else k_ld_attn2s<2,2><<<64, 64, 0, st>>>(C.f_qkv, L.qnorm, L.knorm, g_ld_invf, C.a_dev, kr, vr, 8, C.ob);
 }
 
